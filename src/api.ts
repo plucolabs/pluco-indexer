@@ -1,0 +1,55 @@
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { Repository } from "./types.js";
+
+function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  const payload = JSON.stringify(body);
+  res.writeHead(status, { "content-type": "application/json; charset=utf-8" });
+  res.end(payload);
+}
+
+export function createApi(repo: Repository) {
+  return createServer(async (req: IncomingMessage, res: ServerResponse) => {
+    try {
+      const url = new URL(req.url ?? "/", "http://localhost");
+      if (req.method !== "GET") {
+        sendJson(res, 405, { error: "method not allowed" });
+        return;
+      }
+      if (url.pathname === "/health") {
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+      const pieceMatch = url.pathname.match(/^\/pieces\/(\d+)$/);
+      if (pieceMatch) {
+        const piece = await repo.getPiece(pieceMatch[1]);
+        if (!piece) {
+          sendJson(res, 404, { error: "piece not found" });
+          return;
+        }
+        sendJson(res, 200, piece);
+        return;
+      }
+      if (url.pathname === "/sales") {
+        const creator = url.searchParams.get("creator");
+        if (!creator) {
+          sendJson(res, 400, { error: "creator query parameter is required" });
+          return;
+        }
+        sendJson(res, 200, await repo.getSalesByCreator(creator));
+        return;
+      }
+      if (url.pathname === "/listings") {
+        const listings = await repo.getListings();
+        sendJson(
+          res,
+          200,
+          listings.filter((l) => !l.invalidated),
+        );
+        return;
+      }
+      sendJson(res, 404, { error: "not found" });
+    } catch (error) {
+      sendJson(res, 500, { error: error instanceof Error ? error.message : "internal error" });
+    }
+  });
+}

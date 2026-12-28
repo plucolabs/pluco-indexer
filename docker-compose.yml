@@ -1,0 +1,37 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: pluco
+      POSTGRES_PASSWORD: pluco
+      POSTGRES_DB: pluco
+    ports:
+      - "5432:5432"
+    volumes:
+      - pluco-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pluco"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  indexer:
+    image: node:22-alpine
+    working_dir: /app
+    volumes:
+      - .:/app
+    command: sh -c "npm install && npm run build && npm start"
+    environment:
+      DATABASE_URL: postgres://pluco:pluco@postgres:5432/pluco
+      BASE_RPC_URL: https://mainnet.base.org
+      STOREFRONT_ADDRESS: ${STOREFRONT_ADDRESS:-}
+      START_BLOCK: ${START_BLOCK:-0}
+      PORT: 8787
+    ports:
+      - "8787:8787"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  pluco-pgdata:
