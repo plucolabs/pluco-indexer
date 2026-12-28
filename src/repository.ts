@@ -102,26 +102,26 @@ export class PgRepository implements Repository {
   }
 
   async getPiece(tokenId: string): Promise<Piece | null> {
-    const result = await this.pool.query<Piece>(
+    const result = await this.pool.query(
       "SELECT token_id AS \"tokenId\", creator, owner, token_uri AS \"tokenUri\", range_id AS \"rangeId\", minted_block AS \"mintedBlock\", mint_tx AS \"mintTx\" FROM pieces WHERE token_id = $1",
       [tokenId],
     );
-    return result.rows[0] ?? null;
+    return (result.rows[0] as Piece | undefined) ?? null;
   }
 
   async getSalesByCreator(creator: string): Promise<SaleRecord[]> {
-    const result = await this.pool.query<SaleRecord>(
+    const result = await this.pool.query(
       "SELECT voucher_hash AS \"voucherHash\", range_id AS \"rangeId\", token_id AS \"tokenId\", buyer, creator, price, fee, block_number AS \"blockNumber\", tx_hash AS \"txHash\", log_index AS \"logIndex\" FROM sales WHERE lower(creator) = lower($1) ORDER BY block_number DESC",
       [creator],
     );
-    return result.rows;
+    return result.rows as SaleRecord[];
   }
 
   async getListings(): Promise<Listing[]> {
-    const result = await this.pool.query<Listing>(
+    const result = await this.pool.query(
       "SELECT range_id AS \"rangeId\", voucher_hash AS \"voucherHash\", creator, buyer, range_start AS \"rangeStart\", range_end AS \"rangeEnd\", price, expires_at AS \"expiresAt\", invalidated FROM ranges ORDER BY range_id DESC",
     );
-    return result.rows;
+    return result.rows as Listing[];
   }
 }
 

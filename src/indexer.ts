@@ -1,4 +1,4 @@
-import { createPublicClient, http, parseAbiItem, type PublicClient } from "viem";
+import { createPublicClient, http, parseAbiItem } from "viem";
 import { base } from "viem/chains";
 import { applyLog } from "./handlers.js";
 import type { Repository } from "./types.js";
@@ -24,13 +24,15 @@ export interface IndexerConfig {
   chunkSize: bigint;
 }
 
-export function createPublicBaseClient(rpcUrl: string): PublicClient {
+export function createPublicBaseClient(rpcUrl: string) {
   return createPublicClient({ chain: base, transport: http(rpcUrl) });
 }
 
+export type IndexerClient = ReturnType<typeof createPublicBaseClient>;
+
 export async function pollOnce(
   repo: Repository,
-  client: PublicClient,
+  client: IndexerClient,
   config: IndexerConfig,
   latestBlock?: bigint,
 ): Promise<bigint> {
