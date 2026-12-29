@@ -15,7 +15,7 @@ DATABASE_URL=postgres://pluco:pluco@localhost:5432/pluco \
 STOREFRONT_ADDRESS=0x... START_BLOCK=0 npm run dev
 ```
 
-The schema is applied on startup via `PgRepository.migrate()`. `docker compose up` runs Postgres and the indexer together.
+`docker compose up` runs Postgres and the indexer together. The schema is applied on startup via `PgRepository.migrate()`.
 
 ## Configuration
 
@@ -29,10 +29,21 @@ The schema is applied on startup via `PgRepository.migrate()`. `docker compose u
 
 ## API
 
-- `GET /health`
-- `GET /pieces/:tokenId`
-- `GET /sales?creator=0x...`
-- `GET /listings`
+```bash
+curl http://localhost:8787/health
+curl http://localhost:8787/pieces/1
+curl "http://localhost:8787/sales?creator=0x1111111111111111111111111111111111111111"
+curl http://localhost:8787/listings
+```
+
+- `GET /health` — `{ "ok": true }`
+- `GET /pieces/:tokenId` — piece row, or 404 when unknown
+- `GET /sales?creator=0x...` — sales for a creator address (400 when `creator` is missing or not a 20-byte hex address)
+- `GET /listings` — reserved ranges, excluding invalidated vouchers
+
+## Data model
+
+Tables are created by `src/schema.ts`: `ranges` (one row per reserved voucher range), `pieces` (current owner, creator, mint metadata), `transfers` (deduplicated by `tx_hash`, `log_index`), `sales` (deduplicated the same way) and `sync_state` (`last_indexed_block` cursor).
 
 ## Scripts
 
@@ -40,4 +51,9 @@ The schema is applied on startup via `PgRepository.migrate()`. `docker compose u
 - `npm run build` — tsc build to `dist/`
 - `npm run typecheck` — `tsc --noEmit`
 - `npm start` — run `dist/main.js`
-- `npm test` — vitest (handler and API tests against an in-memory repository, plus Postgres tests when `TEST_DATABASE_URL` is set)
+- `npm test` — vitest (handler, API and cursor tests against an in-memory repository, plus Postgres tests when `TEST_DATABASE_URL` is set)
+- `npm run test:coverage` — vitest with v8 coverage
+
+## Licence
+
+MIT
