@@ -91,6 +91,20 @@ describe("event handlers", () => {
     expect(repo.transfers.length).toBe(1);
   });
 
+  it("ignores unknown events", async () => {
+    const repo = new InMemoryRepository();
+    await applyLog(repo, {
+      eventName: "Approval",
+      args: { owner: "0x0", spender: "0x1", tokenId: 1n },
+      blockNumber: 1n,
+      transactionHash: "0xtx",
+      logIndex: 0,
+    });
+    expect(await repo.getCursor()).toBe(null);
+    expect(repo.transfers.length).toBe(0);
+    expect(repo.sales.length).toBe(0);
+  });
+
   it("polls logs and stores the cursor", async () => {
     const repo = new InMemoryRepository();
     let requestedFrom: bigint | null = null;
@@ -120,6 +134,40 @@ describe("event handlers", () => {
     expect((await repo.getPiece("1"))?.owner).toBe("0xBuyer");
   });
 
+  it("chunks block ranges and resumes from the stored cursor", async () => {
+    const repo = new InMemoryRepository();
+    const ranges: Array<[bigint, bigint]> = [];
+    const fakeClient = {
+      getBlockNumber: async () => 11n,
+      getLogs: async (params: { fromBlock: bigint; toBlock: bigint }) => {
+        ranges.push([params.fromBlock, params.toBlock]);
+        return [];
+      },
+    } as never;
+    const config = {
+      rpcUrl: "http://127.0.0.1:8545",
+      storefrontAddress: "0x0000000000000000000000000000000000000001" as const,
+      startBlock: 5n,
+      chunkSize: 2n,
+    };
+    await pollOnce(repo, fakeClient, config);
+    expect(ranges).toEqual([
+      [5n, 6n],
+      [7n, 8n],
+      [9n, 10n],
+      [11n, 11n],
+    ]);
+    expect(await repo.getCursor()).toBe(11n);
+
+    ranges.length = 0;
+    await repo.setCursor(11n);
+    await pollOnce(repo, fakeClient, config, 13n);
+    expect(ranges).toEqual([
+      [12n, 13n],
+    ]);
+    expect(await repo.getCursor()).toBe(13n);
+  });
+
   it("serves the read API", async () => {
     const repo = new InMemoryRepository();
     await repo.recordMint({
@@ -144,6 +192,38 @@ describe("event handlers", () => {
 
     const missing = await fetch(`${baseUrl}/pieces/999`);
     expect(missing.status).toBe(404);
+
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  it("validates API requests and filters invalidated listings", async () => {
+    const repo = new InMemoryRepository();
+    const voucherHash = "0x" + "aa".repeat(32);
+    await repo.upsertRange({
+      rangeId: "1",
+      voucherHash,
+      creator: "0xCreator",
+      buyer: null,
+      rangeStart: "1",
+      rangeEnd: "2",
+      price: "10",
+      expiresAt: "2000",
+      blockNumber: "5",
+      txHash: "0xrange",
+    });
+    await repo.invalidateVoucher(voucherHash);
+
+    const server = createApi(repo);
+    await new Promise<void>((resolve) => server.listen(0, resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("no port");
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+
+    expect((await (await fetch(`${baseUrl}/health`)).json())).toEqual({ ok: true });
+    expect((await fetch(`${baseUrl}/sales`)).status).toBe(400);
+    expect(await (await fetch(`${baseUrl}/listings`)).json()).toEqual([]);
+    expect((await fetch(`${baseUrl}/health`, { method: "POST" })).status).toBe(405);
+    expect((await fetch(`${baseUrl}/unknown`)).status).toBe(404);
 
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });

@@ -5,12 +5,30 @@
   "license": "MIT",
   "type": "module",
   "main": "./dist/main.js",
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "start": "node dist/main.js",
-    "migrate": "node dist/migrate.js",
     "test": "vitest run",
+    "typecheck": "tsc --noEmit",
     "dev": "tsx watch src/main.ts"
+  },
+  "keywords": [
+    "pluco",
+    "indexer",
+    "base",
+    "postgres",
+    "viem"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/plucolabs/pluco-indexer.git"
+  },
+  "homepage": "https://github.com/plucolabs/pluco-indexer#readme",
+  "bugs": {
+    "url": "https://github.com/plucolabs/pluco-indexer/issues"
   },
   "dependencies": {
     "pg": "^8.13.0",

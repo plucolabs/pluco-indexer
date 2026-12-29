@@ -30,11 +30,13 @@ api.listen(config.port, () => {
 });
 
 let running = true;
-process.on("SIGINT", () => {
+const shutdown = () => {
   running = false;
   api.close();
   void pool.end();
-});
+};
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);
 
 while (running) {
   try {
