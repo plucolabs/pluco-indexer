@@ -1,6 +1,8 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { Repository } from "./types.js";
 
+const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
+
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   const payload = JSON.stringify(body);
   res.writeHead(status, { "content-type": "application/json; charset=utf-8" });
@@ -33,6 +35,10 @@ export function createApi(repo: Repository) {
         const creator = url.searchParams.get("creator");
         if (!creator) {
           sendJson(res, 400, { error: "creator query parameter is required" });
+          return;
+        }
+        if (!ADDRESS_RE.test(creator)) {
+          sendJson(res, 400, { error: "invalid creator address" });
           return;
         }
         sendJson(res, 200, await repo.getSalesByCreator(creator));

@@ -227,4 +227,166 @@ describe("event handlers", () => {
 
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
+
+  it("rejects malformed creator addresses and accepts valid ones", async () => {
+    const repo = new InMemoryRepository();
+    await repo.recordSale({
+      voucherHash: "0x" + "aa".repeat(32),
+      rangeId: "1",
+      tokenId: "1",
+      buyer: "0xBuyer",
+      creator: "0xCreator",
+      price: "10",
+      fee: "1",
+      blockNumber: "5",
+      txHash: "0xtx",
+      logIndex: 0,
+    });
+    const server = createApi(repo);
+    await new Promise<void>((resolve) => server.listen(0, resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("no port");
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+
+    expect((await fetch(`${baseUrl}/sales?creator=0xCreator`)).status).toBe(400);
+    expect((await fetch(`${baseUrl}/sales?creator=0x1234`)).status).toBe(400);
+    const valid = await fetch(`${baseUrl}/sales?creator=0x${"AB".repeat(20)}`);
+    expect(valid.status).toBe(200);
+    expect(await valid.json()).toEqual([]);
+
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  it("does not advance the cursor when getLogs fails", async () => {
+    const repo = new InMemoryRepository();
+    await repo.setCursor(9n);
+    const failingClient = {
+      getBlockNumber: async () => 20n,
+      getLogs: async () => {
+        throw new Error("rpc down");
+      },
+    } as never;
+    const config = {
+      rpcUrl: "http://127.0.0.1:8545",
+      storefrontAddress: "0x0000000000000000000000000000000000000001" as const,
+      startBlock: 0n,
+      chunkSize: 10n,
+    };
+    await expect(pollOnce(repo, failingClient, config)).rejects.toThrow("rpc down");
+    expect(await repo.getCursor()).toBe(9n);
+  });
+
+  it("is a no-op when the cursor is ahead of the chain head", async () => {
+    const repo = new InMemoryRepository();
+    await repo.setCursor(50n);
+    let getLogsCalled = false;
+    const client = {
+      getBlockNumber: async () => 10n,
+      getLogs: async () => {
+        getLogsCalled = true;
+        return [];
+      },
+    } as never;
+    const config = {
+      rpcUrl: "http://127.0.0.1:8545",
+      storefrontAddress: "0x0000000000000000000000000000000000000001" as const,
+      startBlock: 0n,
+      chunkSize: 10n,
+    };
+    expect(await pollOnce(repo, client, config)).toBe(10n);
+    expect(getLogsCalled).toBe(false);
+    expect(await repo.getCursor()).toBe(50n);
+  });
+
+  it("leaves the cursor unset when startBlock is ahead of the head", async () => {
+    const repo = new InMemoryRepository();
+    let getLogsCalled = false;
+    const client = {
+      getBlockNumber: async () => 3n,
+      getLogs: async () => {
+        getLogsCalled = true;
+        return [];
+      },
+    } as never;
+    const config = {
+      rpcUrl: "http://127.0.0.1:8545",
+      storefrontAddress: "0x0000000000000000000000000000000000000001" as const,
+      startBlock: 100n,
+      chunkSize: 10n,
+    };
+    expect(await pollOnce(repo, client, config)).toBe(3n);
+    expect(getLogsCalled).toBe(false);
+    expect(await repo.getCursor()).toBe(null);
+  });
+
+  it("defaults a missing sale creator to the zero address", async () => {
+    const repo = new InMemoryRepository();
+    await applyLog(repo, {
+      eventName: "VoucherRedeemed",
+      args: {
+        voucherHash: "0x" + "11".repeat(32),
+        rangeId: 1n,
+        tokenId: 2n,
+        buyer: "0xBuyer",
+        price: "100",
+        fee: "2",
+      },
+      blockNumber: 7n,
+      transactionHash: "0xsale",
+      logIndex: 1,
+    });
+    const sales = await repo.getSalesByCreator("0x0000000000000000000000000000000000000000");
+    expect(sales.length).toBe(1);
+    expect(sales[0].tokenId).toBe("2");
+    expect(sales[0].creator).toBe("0x0000000000000000000000000000000000000000");
+  });
+
+  it("links a minted piece to the creator's latest range and tracks ownership transfers", async () => {
+    const repo = new InMemoryRepository();
+    const creator = "0xCreator";
+    for (const rangeId of ["1", "2"]) {
+      await repo.upsertRange({
+        rangeId,
+        voucherHash: "0x" + (rangeId === "1" ? "11" : "22").repeat(32),
+        creator,
+        buyer: null,
+        rangeStart: rangeId,
+        rangeEnd: rangeId,
+        price: "100",
+        expiresAt: "2000",
+        blockNumber: "5",
+        txHash: "0xrange" + rangeId,
+      });
+    }
+    await repo.recordMint({
+      tokenId: "7",
+      buyer: "0xBuyer",
+      creator,
+      price: "100",
+      fee: "2",
+      blockNumber: "6",
+      txHash: "0xmint",
+      logIndex: 0,
+    });
+    expect((await repo.getPiece("7"))?.rangeId).toBe("2");
+
+    await repo.recordTransfer({
+      tokenId: "7",
+      from: "0xBuyer",
+      to: "0xSecond",
+      blockNumber: "7",
+      txHash: "0xt1",
+      logIndex: 0,
+    });
+    await repo.recordTransfer({
+      tokenId: "7",
+      from: "0xSecond",
+      to: "0xThird",
+      blockNumber: "8",
+      txHash: "0xt2",
+      logIndex: 0,
+    });
+    expect((await repo.getPiece("7"))?.owner).toBe("0xThird");
+    expect(repo.transfers.length).toBe(2);
+  });
 });

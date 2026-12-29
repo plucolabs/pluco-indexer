@@ -162,6 +162,12 @@ export class InMemoryRepository implements Repository {
   }
 
   async recordMint(mint: MintRecord): Promise<void> {
+    const lowerCreator = mint.creator.toLowerCase();
+    let latest: (RangeRecord & { invalidated: boolean }) | undefined;
+    for (const range of this.ranges.values()) {
+      if (range.creator.toLowerCase() !== lowerCreator) continue;
+      if (!latest || BigInt(range.rangeId) > BigInt(latest.rangeId)) latest = range;
+    }
     const piece = this.pieces.get(mint.tokenId) ?? {
       tokenId: mint.tokenId,
       creator: mint.creator,
@@ -173,6 +179,7 @@ export class InMemoryRepository implements Repository {
     };
     piece.creator = mint.creator;
     piece.owner = mint.buyer;
+    piece.rangeId = latest?.rangeId ?? null;
     piece.mintedBlock = mint.blockNumber;
     piece.mintTx = mint.txHash;
     this.pieces.set(mint.tokenId, piece);
