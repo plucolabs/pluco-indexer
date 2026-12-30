@@ -91,10 +91,10 @@ describe("event handlers", () => {
     expect(repo.transfers.length).toBe(1);
   });
 
-  it("ignores unknown events", async () => {
+  it("ignores unknown events without a source", async () => {
     const repo = new InMemoryRepository();
     await applyLog(repo, {
-      eventName: "Approval",
+      eventName: "SomethingElse",
       args: { owner: "0x0", spender: "0x1", tokenId: 1n },
       blockNumber: 1n,
       transactionHash: "0xtx",

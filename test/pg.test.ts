@@ -12,11 +12,11 @@ describe.skipIf(!databaseUrl)("PgRepository", () => {
     pool = new Pool({ connectionString: databaseUrl });
     repo = new PgRepository(pool);
     await repo.migrate();
-    await pool.query("TRUNCATE ranges, pieces, transfers, sales, sync_state RESTART IDENTITY");
+    await pool.query("TRUNCATE ranges, pieces, transfers, sales, sync_state, market_listings, market_offers, market_sales, contract_events RESTART IDENTITY");
   });
 
   afterAll(async () => {
-    await pool?.query("TRUNCATE ranges, pieces, transfers, sales, sync_state RESTART IDENTITY");
+    await pool?.query("TRUNCATE ranges, pieces, transfers, sales, sync_state, market_listings, market_offers, market_sales, contract_events RESTART IDENTITY");
     await pool?.end();
   });
 
@@ -61,5 +61,30 @@ describe.skipIf(!databaseUrl)("PgRepository", () => {
     expect((await repo.getPiece("1"))?.creator).toBe("0xcreator");
     expect((await repo.getSalesByCreator("0xCREATOR")).length).toBe(1);
     expect((await repo.getListings()).length).toBe(1);
+  });
+
+  it("persists marketplace listings, offers, sales and contract events", async () => {
+    await repo.upsertMarketListing({
+      listingId: "1", collection: "0xcollection", tokenId: "7", seller: "0xseller",
+      price: "900", paymentToken: "0x0000000000000000000000000000000000000000",
+      active: true, blockNumber: "12", txHash: "0xlist",
+    });
+    await repo.recordMarketSale({
+      kind: "sold", listingId: "1", offerId: null, collection: null, tokenId: null,
+      seller: null, buyer: "0xbuyer", price: "900", royalty: "45", fee: "22",
+      paymentToken: "0x0000000000000000000000000000000000000000",
+      blockNumber: "13", txHash: "0xsold", logIndex: 0,
+    });
+    await repo.closeMarketListing("1", "13", "0xsold");
+    await repo.recordContractEvent({
+      source: "marketplace", eventName: "FeeSet", address: "0xmarket",
+      args: { feeBps: "250" }, blockNumber: "13", txHash: "0xsold", logIndex: 1,
+    });
+    expect(await repo.getMarketListings()).toEqual([]);
+    const sales = await repo.getMarketSales();
+    expect(sales).toHaveLength(1);
+    expect(sales[0].collection).toBe("0xcollection");
+    expect(sales[0].seller).toBe("0xseller");
+    expect(sales[0].tokenId).toBe("7");
   });
 });
