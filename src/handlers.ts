@@ -118,6 +118,38 @@ export async function applyLog(repo: Repository, log: DecodedLog): Promise<void>
       });
       return;
     }
+    case "TransferSingle":
+    case "TransferBatch": {
+      // ERC-1155 movement on a watched collection contract. A removed log
+      // reverts the whole log (every batch entry) at once.
+      if (log.source !== "collection") return;
+      if (log.removed) {
+        await repo.revertCollection1155Transfer(log.transactionHash, logIndex);
+        return;
+      }
+      const ids = log.eventName === "TransferSingle" ? [log.args.id] : log.args.ids;
+      const values = log.eventName === "TransferSingle" ? [log.args.value] : log.args.values;
+      if (!Array.isArray(ids) || !Array.isArray(values) || ids.length !== values.length) {
+        throw new Error(
+          `Malformed ${log.eventName} log ${log.transactionHash}:${logIndex}: ids/values length mismatch`,
+        );
+      }
+      for (let batchIndex = 0; batchIndex < ids.length; batchIndex += 1) {
+        await repo.recordCollection1155Transfer({
+          collection: s(log.address),
+          operator: s(log.args.operator),
+          tokenId: s(ids[batchIndex]),
+          from: s(log.args.from),
+          to: s(log.args.to),
+          value: s(values[batchIndex]),
+          blockNumber,
+          txHash: log.transactionHash,
+          logIndex,
+          batchIndex,
+        });
+      }
+      return;
+    }
     case "Mint": {
       await repo.recordMint({
         tokenId: s(log.args.tokenId),

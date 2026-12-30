@@ -93,6 +93,10 @@ export interface Repository {
   revertCollectionTransfer(txHash: string, logIndex: number): Promise<void>;
   getCollectionToken(collection: string, tokenId: string): Promise<CollectionToken | null>;
   getCollectionTokens(collection: string): Promise<CollectionToken[]>;
+  recordCollection1155Transfer(transfer: Collection1155TransferRecord): Promise<void>;
+  revertCollection1155Transfer(txHash: string, logIndex: number): Promise<void>;
+  getCollection1155Balance(collection: string, tokenId: string, owner: string): Promise<Collection1155Balance | null>;
+  getCollection1155Balances(collection: string, tokenId?: string): Promise<Collection1155Balance[]>;
   getMarketListings(): Promise<MarketListingRecord[]>;
   getMarketOffers(): Promise<MarketOfferRecord[]>;
   getMarketSales(): Promise<MarketSaleRecord[]>;
@@ -180,13 +184,17 @@ export interface EnsureCollectionRecord {
   startBlock: string;
 }
 
-/** One row of `collections`: a discovered ERC-721 collection + its own resumable cursor. */
+export type CollectionStandard = "erc721" | "erc1155";
+
+/** One row of `collections`: a discovered collection + its own resumable cursor. */
 export interface CollectionRecord {
   address: string;
   creator: string | null;
   name: string | null;
   category: string | null;
   source: CollectionSource;
+  /** Detected from watched logs: Transfer => erc721, TransferSingle/Batch => erc1155. */
+  standard: CollectionStandard | null;
   active: boolean;
   discoveredBlock: string;
   lastIndexedBlock: string | null;
@@ -204,5 +212,42 @@ export interface CollectionToken {
   owner: string;
   updatedBlock: string;
   updatedLogIndex: number;
+  txHash: string;
+}
+
+/**
+ * One ERC-1155 movement inside a TransferSingle (batchIndex 0) or one entry
+ * of a TransferBatch (batchIndex = position in ids/values). Deduplicated by
+ * (txHash, logIndex, batchIndex).
+ */
+export interface Collection1155TransferRecord {
+  collection: string;
+  operator: string;
+  tokenId: string;
+  from: string;
+  to: string;
+  value: string;
+  blockNumber: string;
+  txHash: string;
+  logIndex: number;
+  batchIndex: number;
+}
+
+/**
+ * Current ERC-1155 balance of one owner for one token in one collection.
+ * Balances are the sum of deduplicated transfer deltas, so replays cannot
+ * double-count and backfills converge regardless of arrival order; the
+ * updated* marker only moves forward in chain order. Zero rows are kept so
+ * a sold-out holder reads 0 rather than unknown; the zero address (mint
+ * source / burn sink) never gets a balance row.
+ */
+export interface Collection1155Balance {
+  collection: string;
+  tokenId: string;
+  owner: string;
+  balance: string;
+  updatedBlock: string;
+  updatedLogIndex: number;
+  updatedBatchIndex: number;
   txHash: string;
 }

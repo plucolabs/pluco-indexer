@@ -128,8 +128,20 @@ export const COLLECTION_CREATED = parseAbiItem(
 
 export const FACTORY_EVENTS = [COLLECTION_CREATED, TREASURY_SET, FEE_SET, OWNERSHIP_TRANSFERRED] as const;
 
-/** Transfer logs watched on every discovered collection contract. */
-export const COLLECTION_EVENTS = [TRANSFER] as const;
+// ------------------------------------------------------------ ERC-1155
+export const TRANSFER_SINGLE = parseAbiItem(
+  "event TransferSingle(address indexed operator, address indexed from, address indexed to, uint256 id, uint256 value)",
+);
+export const TRANSFER_BATCH = parseAbiItem(
+  "event TransferBatch(address indexed operator, address indexed from, address indexed to, uint256[] ids, uint256[] values)",
+);
+
+/**
+ * Transfer logs watched on every discovered collection contract: ERC-721
+ * Transfer plus ERC-1155 TransferSingle/TransferBatch, so both standards
+ * are indexed under the same discovery sources and per-collection cursors.
+ */
+export const COLLECTION_EVENTS = [TRANSFER, TRANSFER_SINGLE, TRANSFER_BATCH] as const;
 
 export interface IndexerConfig {
   rpcUrl: string;
@@ -141,7 +153,7 @@ export interface IndexerConfig {
   registryAddress?: `0x${string}`;
   /** PlucoFactory address; CollectionCreated discovers collections to watch. */
   factoryAddress?: `0x${string}`;
-  /** Extra collection contracts to watch for Transfer logs, beyond discovered ones. */
+  /** Extra collection contracts (ERC-721 or ERC-1155) to watch, beyond discovered ones. */
   collectionAddresses?: `0x${string}`[];
   startBlock: bigint;
   chunkSize: bigint;

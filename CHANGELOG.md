@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.0
+
+- ERC-1155 collection watching: `TransferSingle`/`TransferBatch` logs are polled on every discovered/configured collection under the same per-collection cursors as ERC-721 `Transfer`. Movements land in `collection_1155_transfers` (deduplicated by `tx_hash`, `log_index`, `batch_index`, so replays cannot double-count) and maintain `collection_1155_balances` per (collection, tokenId, owner) as summed deltas with a forward-only chain-order marker — backfills converge in any arrival order, the zero address holds no balance, sold-out holders read 0. Reorg-removed logs revert the whole log (every batch entry) and rewind balance markers to the latest surviving transfer. Collections gain a detected `standard` (`erc721`/`erc1155`). New API: `/collections/:address/balances`, `/collections/:address/tokens/:tokenId/balances`, `/collections/:address/tokens/:tokenId/balances/:owner`.
+
 ## 0.3.0
 
 - Collection Transfer watching: collections are discovered from `PlucoRegistry.CollectionRegistered` (`REGISTRY_ADDRESS`), `PlucoFactory.CollectionCreated` (`FACTORY_ADDRESS`), marketplace `Listed`/`OfferMade`, or `COLLECTION_ADDRESSES` config, and each collection's ERC-721 `Transfer` logs are polled under its own resumable cursor (`collections.last_indexed_block`, batched by shared cursor). Secondary-sale transfers rewrite `collection_tokens.owner` (chain-order guarded, so replays cannot overwrite newer owners); reorg-removed logs revert ownership to the previous transfer. New tables `collections`, `collection_transfers`, `collection_tokens`; new API `/collections`, `/collections/:address/tokens`, `/collections/:address/tokens/:tokenId`.

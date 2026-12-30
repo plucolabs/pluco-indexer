@@ -127,10 +127,13 @@ CREATE TABLE IF NOT EXISTS collections (
   name TEXT,
   category TEXT,
   source TEXT NOT NULL,
+  standard TEXT,
   active BOOLEAN NOT NULL DEFAULT TRUE,
   discovered_block NUMERIC NOT NULL,
   last_indexed_block NUMERIC
 );
+
+ALTER TABLE collections ADD COLUMN IF NOT EXISTS standard TEXT;
 
 CREATE TABLE IF NOT EXISTS collection_transfers (
   id BIGSERIAL PRIMARY KEY,
@@ -157,4 +160,35 @@ CREATE TABLE IF NOT EXISTS collection_tokens (
 CREATE INDEX IF NOT EXISTS idx_collections_cursor ON collections (last_indexed_block);
 CREATE INDEX IF NOT EXISTS idx_collection_transfers_token ON collection_transfers (collection, token_id, block_number DESC, log_index DESC);
 CREATE INDEX IF NOT EXISTS idx_collection_tokens_owner ON collection_tokens (owner);
+
+CREATE TABLE IF NOT EXISTS collection_1155_transfers (
+  id BIGSERIAL PRIMARY KEY,
+  collection TEXT NOT NULL REFERENCES collections(address),
+  operator TEXT NOT NULL,
+  token_id NUMERIC NOT NULL,
+  from_addr TEXT NOT NULL,
+  to_addr TEXT NOT NULL,
+  value NUMERIC NOT NULL,
+  block_number NUMERIC NOT NULL,
+  tx_hash TEXT NOT NULL,
+  log_index INTEGER NOT NULL,
+  batch_index INTEGER NOT NULL,
+  UNIQUE (tx_hash, log_index, batch_index)
+);
+
+CREATE TABLE IF NOT EXISTS collection_1155_balances (
+  collection TEXT NOT NULL REFERENCES collections(address),
+  token_id NUMERIC NOT NULL,
+  owner TEXT NOT NULL,
+  balance NUMERIC NOT NULL,
+  updated_block NUMERIC NOT NULL,
+  updated_log_index INTEGER NOT NULL,
+  updated_batch_index INTEGER NOT NULL,
+  tx_hash TEXT NOT NULL,
+  PRIMARY KEY (collection, token_id, owner)
+);
+
+CREATE INDEX IF NOT EXISTS idx_collection_1155_transfers_token ON collection_1155_transfers (collection, token_id, block_number DESC, log_index DESC, batch_index DESC);
+CREATE INDEX IF NOT EXISTS idx_collection_1155_balances_owner ON collection_1155_balances (owner);
+CREATE INDEX IF NOT EXISTS idx_collection_1155_balances_holders ON collection_1155_balances (collection, token_id) WHERE balance <> 0;
 `;

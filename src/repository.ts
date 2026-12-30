@@ -1,6 +1,8 @@
 import type { Pool } from "pg";
 import { INIT_SQL } from "./schema.js";
 import type {
+  Collection1155Balance,
+  Collection1155TransferRecord,
   CollectionRecord,
   CollectionToken,
   CollectionTransferRecord,
@@ -282,7 +284,7 @@ export class PgRepository implements Repository {
 
   async getCollections(): Promise<CollectionRecord[]> {
     const result = await this.pool.query(
-      `SELECT address, creator, name, category, source, active,
+      `SELECT address, creator, name, category, source, standard, active,
               discovered_block AS "discoveredBlock", last_indexed_block AS "lastIndexedBlock"
        FROM collections ORDER BY discovered_block, address`,
     );
@@ -302,6 +304,10 @@ export class PgRepository implements Repository {
       address: transfer.collection, creator: null, name: null, category: null,
       source: "config", discoveredBlock: transfer.blockNumber, startBlock: transfer.blockNumber,
     });
+    await this.pool.query(
+      "UPDATE collections SET standard = 'erc721' WHERE address = lower($1) AND standard IS NULL",
+      [transfer.collection],
+    );
     await this.pool.query(
       `INSERT INTO collection_transfers (collection, token_id, from_addr, to_addr, block_number, tx_hash, log_index)
        VALUES (lower($1),$2,$3,$4,$5,$6,$7) ON CONFLICT (tx_hash, log_index) DO NOTHING`,
@@ -365,6 +371,148 @@ export class PgRepository implements Repository {
     return result.rows as CollectionToken[];
   }
 
+  async recordCollection1155Transfer(transfer: Collection1155TransferRecord): Promise<void> {
+    await this.ensureCollection({
+      address: transfer.collection, creator: null, name: null, category: null,
+      source: "config", discoveredBlock: transfer.blockNumber, startBlock: transfer.blockNumber,
+    });
+    await this.pool.query(
+      "UPDATE collections SET standard = 'erc1155' WHERE address = lower($1) AND standard IS NULL",
+      [transfer.collection],
+    );
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      // Dedupe first: balances move only when the transfer row is new, so
+      // replays/re-polls can never double-count a movement.
+      const inserted = await client.query(
+        `INSERT INTO collection_1155_transfers
+           (collection, operator, token_id, from_addr, to_addr, value, block_number, tx_hash, log_index, batch_index)
+         VALUES (lower($1),$2,$3,$4,$5,$6,$7,$8,$9,$10)
+         ON CONFLICT (tx_hash, log_index, batch_index) DO NOTHING RETURNING id`,
+        [transfer.collection, transfer.operator, transfer.tokenId, transfer.from, transfer.to,
+         transfer.value, transfer.blockNumber, transfer.txHash, transfer.logIndex, transfer.batchIndex],
+      );
+      if (inserted.rows[0]) {
+        const zero = "0x0000000000000000000000000000000000000000";
+        const applyDelta = async (owner: string, delta: string) => {
+          if (owner.toLowerCase() === zero) return; // mint source / burn sink hold no balance
+          await client.query(
+            `INSERT INTO collection_1155_balances
+               (collection, token_id, owner, balance, updated_block, updated_log_index, updated_batch_index, tx_hash)
+             VALUES (lower($1),$2,lower($3),$4::numeric,$5,$6,$7,$8)
+             ON CONFLICT (collection, token_id, owner) DO UPDATE SET
+               balance = collection_1155_balances.balance + EXCLUDED.balance,
+               updated_block = CASE WHEN (collection_1155_balances.updated_block, collection_1155_balances.updated_log_index, collection_1155_balances.updated_batch_index)
+                   < (EXCLUDED.updated_block, EXCLUDED.updated_log_index, EXCLUDED.updated_batch_index)
+                 THEN EXCLUDED.updated_block ELSE collection_1155_balances.updated_block END,
+               updated_log_index = CASE WHEN (collection_1155_balances.updated_block, collection_1155_balances.updated_log_index, collection_1155_balances.updated_batch_index)
+                   < (EXCLUDED.updated_block, EXCLUDED.updated_log_index, EXCLUDED.updated_batch_index)
+                 THEN EXCLUDED.updated_log_index ELSE collection_1155_balances.updated_log_index END,
+               updated_batch_index = CASE WHEN (collection_1155_balances.updated_block, collection_1155_balances.updated_log_index, collection_1155_balances.updated_batch_index)
+                   < (EXCLUDED.updated_block, EXCLUDED.updated_log_index, EXCLUDED.updated_batch_index)
+                 THEN EXCLUDED.updated_batch_index ELSE collection_1155_balances.updated_batch_index END,
+               tx_hash = CASE WHEN (collection_1155_balances.updated_block, collection_1155_balances.updated_log_index, collection_1155_balances.updated_batch_index)
+                   < (EXCLUDED.updated_block, EXCLUDED.updated_log_index, EXCLUDED.updated_batch_index)
+                 THEN EXCLUDED.tx_hash ELSE collection_1155_balances.tx_hash END`,
+            [transfer.collection, transfer.tokenId, owner, delta,
+             transfer.blockNumber, transfer.logIndex, transfer.batchIndex, transfer.txHash],
+          );
+        };
+        // Debit then credit; a self-transfer nets to zero on the same row.
+        await applyDelta(transfer.from, `-${transfer.value}`);
+        await applyDelta(transfer.to, transfer.value);
+      }
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async revertCollection1155Transfer(txHash: string, logIndex: number): Promise<void> {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const removed = await client.query<{
+        collection: string; token_id: string; from_addr: string; to_addr: string; value: string;
+      }>(
+        `DELETE FROM collection_1155_transfers WHERE tx_hash = $1 AND log_index = $2
+         RETURNING collection, token_id, from_addr, to_addr, value`,
+        [txHash, logIndex],
+      );
+      const zero = "0x0000000000000000000000000000000000000000";
+      const affected = new Set<string>();
+      for (const row of removed.rows) {
+        const reverse = async (owner: string, delta: string) => {
+          if (owner.toLowerCase() === zero) return;
+          await client.query(
+            `UPDATE collection_1155_balances SET balance = balance + $4::numeric
+             WHERE collection = $1 AND token_id = $2 AND owner = lower($3)`,
+            [row.collection, row.token_id, owner, delta],
+          );
+          affected.add(`${row.collection}|${row.token_id}|${owner.toLowerCase()}`);
+        };
+        await reverse(row.from_addr, row.value);
+        await reverse(row.to_addr, `-${row.value}`);
+      }
+      // Rewind each affected balance marker to its latest surviving transfer.
+      for (const key of affected) {
+        const [collection, tokenId, owner] = key.split("|");
+        const latest = await client.query<{ block_number: string; log_index: number; batch_index: number; tx_hash: string }>(
+          `SELECT block_number, log_index, batch_index, tx_hash FROM collection_1155_transfers
+           WHERE collection = $1 AND token_id = $2 AND (lower(from_addr) = $3 OR lower(to_addr) = $3)
+           ORDER BY block_number DESC, log_index DESC, batch_index DESC LIMIT 1`,
+          [collection, tokenId, owner],
+        );
+        if (latest.rows[0]) {
+          await client.query(
+            `UPDATE collection_1155_balances SET updated_block = $4, updated_log_index = $5,
+               updated_batch_index = $6, tx_hash = $7
+             WHERE collection = $1 AND token_id = $2 AND owner = $3`,
+            [collection, tokenId, owner, latest.rows[0].block_number, latest.rows[0].log_index, latest.rows[0].batch_index, latest.rows[0].tx_hash],
+          );
+        } else {
+          await client.query(
+            "DELETE FROM collection_1155_balances WHERE collection = $1 AND token_id = $2 AND owner = $3",
+            [collection, tokenId, owner],
+          );
+        }
+      }
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async getCollection1155Balance(collection: string, tokenId: string, owner: string): Promise<Collection1155Balance | null> {
+    const result = await this.pool.query(
+      `SELECT collection, token_id AS "tokenId", owner, balance, updated_block AS "updatedBlock",
+              updated_log_index AS "updatedLogIndex", updated_batch_index AS "updatedBatchIndex", tx_hash AS "txHash"
+       FROM collection_1155_balances
+       WHERE collection = lower($1) AND token_id = $2 AND owner = lower($3)`,
+      [collection, tokenId, owner],
+    );
+    return (result.rows[0] as Collection1155Balance | undefined) ?? null;
+  }
+
+  async getCollection1155Balances(collection: string, tokenId?: string): Promise<Collection1155Balance[]> {
+    const result = await this.pool.query(
+      `SELECT collection, token_id AS "tokenId", owner, balance, updated_block AS "updatedBlock",
+              updated_log_index AS "updatedLogIndex", updated_batch_index AS "updatedBatchIndex", tx_hash AS "txHash"
+       FROM collection_1155_balances
+       WHERE collection = lower($1) AND balance <> 0 ${tokenId === undefined ? "" : "AND token_id = $2"}
+       ORDER BY token_id, owner`,
+      tokenId === undefined ? [collection] : [collection, tokenId],
+    );
+    return result.rows as Collection1155Balance[];
+  }
+
 }
 
 export class InMemoryRepository implements Repository {
@@ -379,6 +527,8 @@ export class InMemoryRepository implements Repository {
   collections = new Map<string, CollectionRecord>();
   collectionTransfers: CollectionTransferRecord[] = [];
   collectionTokens = new Map<string, CollectionToken>();
+  collection1155Transfers: Collection1155TransferRecord[] = [];
+  collection1155Balances = new Map<string, Collection1155Balance>();
   cursor: bigint | null = null;
 
   async migrate(): Promise<void> {}
@@ -550,6 +700,7 @@ export class InMemoryRepository implements Repository {
       name: collection.name,
       category: collection.category,
       source: collection.source,
+      standard: null,
       active: true,
       discoveredBlock: collection.discoveredBlock,
       lastIndexedBlock: (BigInt(collection.startBlock) - 1n).toString(),
@@ -581,6 +732,8 @@ export class InMemoryRepository implements Repository {
       address: collection, creator: null, name: null, category: null,
       source: "config", discoveredBlock: transfer.blockNumber, startBlock: transfer.blockNumber,
     });
+    const known = this.collections.get(collection);
+    if (known && known.standard === null) known.standard = "erc721";
     if (!this.collectionTransfers.some((t) => t.txHash === transfer.txHash && t.logIndex === transfer.logIndex)) {
       this.collectionTransfers.push({ ...transfer, collection });
     }
@@ -633,5 +786,102 @@ export class InMemoryRepository implements Repository {
     return [...this.collectionTokens.values()]
       .filter((t) => t.collection === lower)
       .sort((a, b) => (BigInt(a.tokenId) > BigInt(b.tokenId) ? 1 : -1));
+  }
+
+  async recordCollection1155Transfer(transfer: Collection1155TransferRecord): Promise<void> {
+    const collection = transfer.collection.toLowerCase();
+    await this.ensureCollection({
+      address: collection, creator: null, name: null, category: null,
+      source: "config", discoveredBlock: transfer.blockNumber, startBlock: transfer.blockNumber,
+    });
+    const known = this.collections.get(collection);
+    if (known && known.standard === null) known.standard = "erc1155";
+    const duplicate = this.collection1155Transfers.some(
+      (t) => t.txHash === transfer.txHash && t.logIndex === transfer.logIndex && t.batchIndex === transfer.batchIndex,
+    );
+    if (duplicate) return; // balances move only for new transfer rows
+    this.collection1155Transfers.push({ ...transfer, collection });
+    const zero = "0x0000000000000000000000000000000000000000";
+    const applyDelta = (ownerRaw: string, delta: bigint) => {
+      const owner = ownerRaw.toLowerCase();
+      if (owner === zero) return;
+      const key = `${collection}:${transfer.tokenId}:${owner}`;
+      const existing = this.collection1155Balances.get(key);
+      const newer =
+        !existing ||
+        BigInt(transfer.blockNumber) > BigInt(existing.updatedBlock) ||
+        (BigInt(transfer.blockNumber) === BigInt(existing.updatedBlock) &&
+          (transfer.logIndex > existing.updatedLogIndex ||
+            (transfer.logIndex === existing.updatedLogIndex && transfer.batchIndex > existing.updatedBatchIndex)));
+      this.collection1155Balances.set(key, {
+        collection,
+        tokenId: transfer.tokenId,
+        owner,
+        balance: ((existing ? BigInt(existing.balance) : 0n) + delta).toString(),
+        updatedBlock: newer ? transfer.blockNumber : existing.updatedBlock,
+        updatedLogIndex: newer ? transfer.logIndex : existing.updatedLogIndex,
+        updatedBatchIndex: newer ? transfer.batchIndex : existing.updatedBatchIndex,
+        txHash: newer ? transfer.txHash : existing.txHash,
+      });
+    };
+    applyDelta(transfer.from, -BigInt(transfer.value));
+    applyDelta(transfer.to, BigInt(transfer.value));
+  }
+
+  async revertCollection1155Transfer(txHash: string, logIndex: number): Promise<void> {
+    const removed = this.collection1155Transfers.filter((t) => t.txHash === txHash && t.logIndex === logIndex);
+    if (removed.length === 0) return;
+    this.collection1155Transfers = this.collection1155Transfers.filter(
+      (t) => !(t.txHash === txHash && t.logIndex === logIndex),
+    );
+    const zero = "0x0000000000000000000000000000000000000000";
+    const affected = new Set<string>();
+    for (const row of removed) {
+      const reverse = (ownerRaw: string, delta: bigint) => {
+        const owner = ownerRaw.toLowerCase();
+        if (owner === zero) return;
+        const key = `${row.collection}:${row.tokenId}:${owner}`;
+        const existing = this.collection1155Balances.get(key);
+        if (existing) existing.balance = (BigInt(existing.balance) + delta).toString();
+        affected.add(key);
+      };
+      reverse(row.from, BigInt(row.value));
+      reverse(row.to, -BigInt(row.value));
+    }
+    for (const key of affected) {
+      const [collection, tokenId, owner] = key.split(":");
+      const remaining = this.collection1155Transfers
+        .filter(
+          (t) => t.collection === collection && t.tokenId === tokenId &&
+            (t.from.toLowerCase() === owner || t.to.toLowerCase() === owner),
+        )
+        .sort(
+          (a, b) =>
+            Number(BigInt(b.blockNumber) - BigInt(a.blockNumber)) ||
+            b.logIndex - a.logIndex ||
+            b.batchIndex - a.batchIndex,
+        );
+      const existing = this.collection1155Balances.get(key);
+      if (!existing) continue;
+      if (remaining[0]) {
+        existing.updatedBlock = remaining[0].blockNumber;
+        existing.updatedLogIndex = remaining[0].logIndex;
+        existing.updatedBatchIndex = remaining[0].batchIndex;
+        existing.txHash = remaining[0].txHash;
+      } else {
+        this.collection1155Balances.delete(key);
+      }
+    }
+  }
+
+  async getCollection1155Balance(collection: string, tokenId: string, owner: string): Promise<Collection1155Balance | null> {
+    return this.collection1155Balances.get(`${collection.toLowerCase()}:${tokenId}:${owner.toLowerCase()}`) ?? null;
+  }
+
+  async getCollection1155Balances(collection: string, tokenId?: string): Promise<Collection1155Balance[]> {
+    const lower = collection.toLowerCase();
+    return [...this.collection1155Balances.values()]
+      .filter((b) => b.collection === lower && b.balance !== "0" && (tokenId === undefined || b.tokenId === tokenId))
+      .sort((a, b) => (BigInt(a.tokenId) > BigInt(b.tokenId) ? 1 : BigInt(a.tokenId) < BigInt(b.tokenId) ? -1 : a.owner.localeCompare(b.owner)));
   }
 }

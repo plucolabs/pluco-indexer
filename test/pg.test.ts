@@ -12,11 +12,11 @@ describe.skipIf(!databaseUrl)("PgRepository", () => {
     pool = new Pool({ connectionString: databaseUrl });
     repo = new PgRepository(pool);
     await repo.migrate();
-    await pool.query("TRUNCATE ranges, pieces, transfers, sales, sync_state, market_listings, market_offers, market_sales, contract_events, collection_tokens, collection_transfers, collections RESTART IDENTITY");
+    await pool.query("TRUNCATE ranges, pieces, transfers, sales, sync_state, market_listings, market_offers, market_sales, contract_events, collection_1155_balances, collection_1155_transfers, collection_tokens, collection_transfers, collections RESTART IDENTITY");
   });
 
   afterAll(async () => {
-    await pool?.query("TRUNCATE ranges, pieces, transfers, sales, sync_state, market_listings, market_offers, market_sales, contract_events, collection_tokens, collection_transfers, collections RESTART IDENTITY");
+    await pool?.query("TRUNCATE ranges, pieces, transfers, sales, sync_state, market_listings, market_offers, market_sales, contract_events, collection_1155_balances, collection_1155_transfers, collection_tokens, collection_transfers, collections RESTART IDENTITY");
     await pool?.end();
   });
 
@@ -119,5 +119,41 @@ describe.skipIf(!databaseUrl)("PgRepository", () => {
     // Reorg removal of the sale reverts owner to the minter.
     await repo.revertCollectionTransfer("0xsale1", 1);
     expect((await repo.getCollectionToken(collection, "1"))?.owner).toBe("0xalice");
+  });
+
+  it("persists ERC-1155 balances with dedupe, batch entries and reorg revert", async () => {
+    const collection = "0x00000000000000000000000000000000000000bb";
+    const zero = "0x0000000000000000000000000000000000000000";
+    const alice = "0x00000000000000000000000000000000000000a1";
+    const bob = "0x00000000000000000000000000000000000000b2";
+    const mint = (tokenId: string, value: string, batchIndex: number) => ({
+      collection, operator: alice, tokenId, from: zero, to: alice, value,
+      blockNumber: "40", txHash: "0x1155mint", logIndex: 3, batchIndex,
+    });
+    await repo.recordCollection1155Transfer(mint("1", "10", 0));
+    await repo.recordCollection1155Transfer(mint("2", "8", 1));
+    await repo.recordCollection1155Transfer(mint("1", "10", 0)); // replay dedupes
+    await repo.recordCollection1155Transfer({
+      collection, operator: alice, tokenId: "1", from: alice, to: bob, value: "4",
+      blockNumber: "41", txHash: "0x1155sale", logIndex: 0, batchIndex: 0,
+    });
+
+    const collections = await repo.getCollections();
+    expect(collections.find((c) => c.address === collection)?.standard).toBe("erc1155");
+    expect((await repo.getCollection1155Balance(collection, "1", alice))?.balance).toBe("6");
+    expect((await repo.getCollection1155Balance(collection, "1", bob))?.balance).toBe("4");
+    expect((await repo.getCollection1155Balances(collection)).map((b) => [b.tokenId, b.owner, b.balance])).toEqual([
+      ["1", alice, "6"],
+      ["1", bob, "4"],
+      ["2", alice, "8"],
+    ]);
+
+    // Reorg removes the sale, then the whole mint batch log.
+    await repo.revertCollection1155Transfer("0x1155sale", 0);
+    expect((await repo.getCollection1155Balance(collection, "1", alice))?.balance).toBe("10");
+    expect(await repo.getCollection1155Balance(collection, "1", bob)).toBeNull();
+    await repo.revertCollection1155Transfer("0x1155mint", 3);
+    expect(await repo.getCollection1155Balances(collection)).toEqual([]);
+    expect(await repo.getCollection1155Balance(collection, "1", alice)).toBeNull();
   });
 });

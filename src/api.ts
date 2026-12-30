@@ -63,6 +63,28 @@ export function createApi(repo: Repository) {
         sendJson(res, 200, token);
         return;
       }
+      const collectionBalancesMatch = url.pathname.match(/^\/collections\/(0x[0-9a-fA-F]{40})\/balances$/);
+      if (collectionBalancesMatch) {
+        sendJson(res, 200, await repo.getCollection1155Balances(collectionBalancesMatch[1]));
+        return;
+      }
+      const tokenBalancesMatch = url.pathname.match(/^\/collections\/(0x[0-9a-fA-F]{40})\/tokens\/(\d+)\/balances$/);
+      if (tokenBalancesMatch) {
+        sendJson(res, 200, await repo.getCollection1155Balances(tokenBalancesMatch[1], tokenBalancesMatch[2]));
+        return;
+      }
+      const ownerBalanceMatch = url.pathname.match(
+        /^\/collections\/(0x[0-9a-fA-F]{40})\/tokens\/(\d+)\/balances\/(0x[0-9a-fA-F]{40})$/,
+      );
+      if (ownerBalanceMatch) {
+        const balance = await repo.getCollection1155Balance(ownerBalanceMatch[1], ownerBalanceMatch[2], ownerBalanceMatch[3]);
+        if (!balance) {
+          sendJson(res, 404, { error: "collection balance not found" });
+          return;
+        }
+        sendJson(res, 200, balance);
+        return;
+      }
       if (url.pathname === "/market/listings") {
         sendJson(res, 200, await repo.getMarketListings());
         return;

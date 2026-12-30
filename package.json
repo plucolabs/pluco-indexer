@@ -1,7 +1,7 @@
 {
   "name": "@plucolabs/pluco-indexer",
-  "version": "0.3.0",
-  "description": "Indexer for Pluco Storefront, Marketplace and collection Transfer events (pluco-core) on Base with Postgres storage and a small read API",
+  "version": "0.4.0",
+  "description": "Indexer for Pluco Storefront, Marketplace and collection Transfer/TransferSingle/TransferBatch events (pluco-core) on Base with Postgres storage and a small read API",
   "license": "MIT",
   "type": "module",
   "main": "./dist/main.js",
