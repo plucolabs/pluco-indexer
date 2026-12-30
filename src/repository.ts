@@ -1,6 +1,19 @@
 import type { Pool } from "pg";
 import { INIT_SQL } from "./schema.js";
-import type { Listing, MintRecord, Piece, RangeRecord, Repository, SaleRecord, TransferRecord } from "./types.js";
+import type {
+  ContractEventRecord,
+  Listing,
+  MarketListingRecord,
+  MarketOfferRecord,
+  MarketOfferStatus,
+  MarketSaleRecord,
+  MintRecord,
+  Piece,
+  RangeRecord,
+  Repository,
+  SaleRecord,
+  TransferRecord,
+} from "./types.js";
 
 export class PgRepository implements Repository {
   constructor(private readonly pool: Pool) {}
@@ -123,6 +136,130 @@ export class PgRepository implements Repository {
     );
     return result.rows as Listing[];
   }
+  async upsertMarketListing(listing: MarketListingRecord): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO market_listings (listing_id, collection, token_id, seller, price, payment_token, active, block_number, tx_hash)
+       VALUES ($1,$2,$3,$4,$5,$6,TRUE,$7,$8)
+       ON CONFLICT (listing_id) DO UPDATE SET collection = EXCLUDED.collection, token_id = EXCLUDED.token_id,
+         seller = EXCLUDED.seller, price = EXCLUDED.price, payment_token = EXCLUDED.payment_token,
+         active = TRUE, block_number = EXCLUDED.block_number, tx_hash = EXCLUDED.tx_hash
+       WHERE market_listings.block_number <= EXCLUDED.block_number`,
+      [listing.listingId, listing.collection, listing.tokenId, listing.seller, listing.price, listing.paymentToken, listing.blockNumber, listing.txHash],
+    );
+  }
+
+  async updateMarketListingPrice(listingId: string, price: string, paymentToken: string, blockNumber: string, txHash: string): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO market_listings (listing_id, price, payment_token, active, block_number, tx_hash)
+       VALUES ($1,$2,$3,TRUE,$4,$5)
+       ON CONFLICT (listing_id) DO UPDATE SET price = EXCLUDED.price, payment_token = EXCLUDED.payment_token,
+         block_number = EXCLUDED.block_number, tx_hash = EXCLUDED.tx_hash
+       WHERE market_listings.block_number <= EXCLUDED.block_number`,
+      [listingId, price, paymentToken, blockNumber, txHash],
+    );
+  }
+
+  async closeMarketListing(listingId: string, blockNumber: string, txHash: string): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO market_listings (listing_id, active, block_number, tx_hash)
+       VALUES ($1,FALSE,$2,$3)
+       ON CONFLICT (listing_id) DO UPDATE SET active = FALSE,
+         block_number = EXCLUDED.block_number, tx_hash = EXCLUDED.tx_hash
+       WHERE market_listings.block_number <= EXCLUDED.block_number`,
+      [listingId, blockNumber, txHash],
+    );
+  }
+
+  async upsertMarketOffer(offer: MarketOfferRecord): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO market_offers (offer_id, collection, token_id, bidder, amount, payment_token, expires_at, status, block_number, tx_hash)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,'active',$8,$9)
+       ON CONFLICT (offer_id) DO UPDATE SET collection = EXCLUDED.collection, token_id = EXCLUDED.token_id,
+         bidder = EXCLUDED.bidder, amount = EXCLUDED.amount, payment_token = EXCLUDED.payment_token,
+         expires_at = EXCLUDED.expires_at, status = 'active',
+         block_number = EXCLUDED.block_number, tx_hash = EXCLUDED.tx_hash
+       WHERE market_offers.block_number <= EXCLUDED.block_number`,
+      [offer.offerId, offer.collection, offer.tokenId, offer.bidder, offer.amount, offer.paymentToken, offer.expiresAt, offer.blockNumber, offer.txHash],
+    );
+  }
+
+  async closeMarketOffer(offerId: string, status: Exclude<MarketOfferStatus, "active">, blockNumber: string, txHash: string): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO market_offers (offer_id, status, block_number, tx_hash)
+       VALUES ($1,$2,$3,$4)
+       ON CONFLICT (offer_id) DO UPDATE SET status = EXCLUDED.status,
+         block_number = EXCLUDED.block_number, tx_hash = EXCLUDED.tx_hash
+       WHERE market_offers.block_number <= EXCLUDED.block_number`,
+      [offerId, status, blockNumber, txHash],
+    );
+  }
+
+  async recordMarketSale(sale: MarketSaleRecord): Promise<void> {
+    // Enrich fields the event itself does not carry from the indexed
+    // listing (Sold) or offer (OfferAccepted) row, when we have it.
+    let { collection, tokenId, seller, buyer } = sale;
+    if (sale.listingId !== null && (collection === null || tokenId === null || seller === null)) {
+      const row = await this.pool.query<{ collection: string | null; token_id: string | null; seller: string | null }>(
+        "SELECT collection, token_id, seller FROM market_listings WHERE listing_id = $1",
+        [sale.listingId],
+      );
+      collection = collection ?? row.rows[0]?.collection ?? null;
+      tokenId = tokenId ?? row.rows[0]?.token_id ?? null;
+      seller = seller ?? row.rows[0]?.seller ?? null;
+    }
+    if (sale.offerId !== null && (collection === null || tokenId === null || buyer === null)) {
+      const row = await this.pool.query<{ collection: string | null; token_id: string | null; bidder: string | null }>(
+        "SELECT collection, token_id, bidder FROM market_offers WHERE offer_id = $1",
+        [sale.offerId],
+      );
+      collection = collection ?? row.rows[0]?.collection ?? null;
+      tokenId = tokenId ?? row.rows[0]?.token_id ?? null;
+      buyer = buyer ?? row.rows[0]?.bidder ?? null;
+    }
+    await this.pool.query(
+      `INSERT INTO market_sales (kind, listing_id, offer_id, collection, token_id, seller, buyer, price, royalty, fee, payment_token, block_number, tx_hash, log_index)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) ON CONFLICT (tx_hash, log_index) DO NOTHING`,
+      [sale.kind, sale.listingId, sale.offerId, collection, tokenId, seller, buyer, sale.price, sale.royalty, sale.fee, sale.paymentToken, sale.blockNumber, sale.txHash, sale.logIndex],
+    );
+  }
+
+  async recordContractEvent(event: ContractEventRecord): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO contract_events (source, event_name, address, args, block_number, tx_hash, log_index)
+       VALUES ($1,$2,$3,$4::jsonb,$5,$6,$7) ON CONFLICT (tx_hash, log_index) DO NOTHING`,
+      [event.source, event.eventName, event.address, JSON.stringify(event.args), event.blockNumber, event.txHash, event.logIndex],
+    );
+  }
+
+  async getMarketListings(): Promise<MarketListingRecord[]> {
+    const result = await this.pool.query(
+      `SELECT listing_id AS "listingId", collection, token_id AS "tokenId", seller, price,
+              payment_token AS "paymentToken", active, block_number AS "blockNumber", tx_hash AS "txHash"
+       FROM market_listings WHERE active ORDER BY listing_id DESC`,
+    );
+    return result.rows as MarketListingRecord[];
+  }
+
+  async getMarketOffers(): Promise<MarketOfferRecord[]> {
+    const result = await this.pool.query(
+      `SELECT offer_id AS "offerId", collection, token_id AS "tokenId", bidder, amount,
+              payment_token AS "paymentToken", expires_at AS "expiresAt", status,
+              block_number AS "blockNumber", tx_hash AS "txHash"
+       FROM market_offers WHERE status = 'active' ORDER BY offer_id DESC`,
+    );
+    return result.rows as MarketOfferRecord[];
+  }
+
+  async getMarketSales(): Promise<MarketSaleRecord[]> {
+    const result = await this.pool.query(
+      `SELECT kind, listing_id AS "listingId", offer_id AS "offerId", collection, token_id AS "tokenId",
+              seller, buyer, price, royalty, fee, payment_token AS "paymentToken",
+              block_number AS "blockNumber", tx_hash AS "txHash", log_index AS "logIndex"
+       FROM market_sales ORDER BY block_number DESC, log_index DESC LIMIT 100`,
+    );
+    return result.rows as MarketSaleRecord[];
+  }
+
 }
 
 export class InMemoryRepository implements Repository {
@@ -130,6 +267,10 @@ export class InMemoryRepository implements Repository {
   pieces = new Map<string, Piece>();
   transfers: TransferRecord[] = [];
   sales: SaleRecord[] = [];
+  marketListings = new Map<string, MarketListingRecord>();
+  marketOffers = new Map<string, MarketOfferRecord>();
+  marketSales: MarketSaleRecord[] = [];
+  contractEvents: ContractEventRecord[] = [];
   cursor: bigint | null = null;
 
   async migrate(): Promise<void> {}
@@ -211,4 +352,78 @@ export class InMemoryRepository implements Repository {
       invalidated: r.invalidated,
     }));
   }
+  async upsertMarketListing(listing: MarketListingRecord): Promise<void> {
+    const existing = this.marketListings.get(listing.listingId);
+    if (existing && BigInt(existing.blockNumber) > BigInt(listing.blockNumber)) return;
+    this.marketListings.set(listing.listingId, { ...listing, active: true });
+  }
+
+  async updateMarketListingPrice(listingId: string, price: string, paymentToken: string, blockNumber: string, txHash: string): Promise<void> {
+    const existing = this.marketListings.get(listingId);
+    if (existing && BigInt(existing.blockNumber) > BigInt(blockNumber)) return;
+    if (existing) Object.assign(existing, { price, paymentToken, blockNumber, txHash });
+    else this.marketListings.set(listingId, { listingId, collection: null, tokenId: null, seller: null, price, paymentToken, active: true, blockNumber, txHash });
+  }
+
+  async closeMarketListing(listingId: string, blockNumber: string, txHash: string): Promise<void> {
+    const existing = this.marketListings.get(listingId);
+    if (existing && BigInt(existing.blockNumber) > BigInt(blockNumber)) return;
+    if (existing) Object.assign(existing, { active: false, blockNumber, txHash });
+    else this.marketListings.set(listingId, { listingId, collection: null, tokenId: null, seller: null, price: null, paymentToken: null, active: false, blockNumber, txHash });
+  }
+
+  async upsertMarketOffer(offer: MarketOfferRecord): Promise<void> {
+    const existing = this.marketOffers.get(offer.offerId);
+    if (existing && BigInt(existing.blockNumber) > BigInt(offer.blockNumber)) return;
+    this.marketOffers.set(offer.offerId, { ...offer, status: "active" });
+  }
+
+  async closeMarketOffer(offerId: string, status: Exclude<MarketOfferStatus, "active">, blockNumber: string, txHash: string): Promise<void> {
+    const existing = this.marketOffers.get(offerId);
+    if (existing && BigInt(existing.blockNumber) > BigInt(blockNumber)) return;
+    if (existing) Object.assign(existing, { status, blockNumber, txHash });
+    else this.marketOffers.set(offerId, { offerId, collection: null, tokenId: null, bidder: null, amount: null, paymentToken: null, expiresAt: null, status, blockNumber, txHash });
+  }
+
+  async recordMarketSale(sale: MarketSaleRecord): Promise<void> {
+    if (this.marketSales.some((s) => s.txHash === sale.txHash && s.logIndex === sale.logIndex)) return;
+    const enriched = { ...sale };
+    if (sale.listingId !== null) {
+      const listing = this.marketListings.get(sale.listingId);
+      enriched.collection = enriched.collection ?? listing?.collection ?? null;
+      enriched.tokenId = enriched.tokenId ?? listing?.tokenId ?? null;
+      enriched.seller = enriched.seller ?? listing?.seller ?? null;
+    }
+    if (sale.offerId !== null) {
+      const offer = this.marketOffers.get(sale.offerId);
+      enriched.collection = enriched.collection ?? offer?.collection ?? null;
+      enriched.tokenId = enriched.tokenId ?? offer?.tokenId ?? null;
+      enriched.buyer = enriched.buyer ?? offer?.bidder ?? null;
+    }
+    this.marketSales.push(enriched);
+  }
+
+  async recordContractEvent(event: ContractEventRecord): Promise<void> {
+    if (this.contractEvents.some((e) => e.txHash === event.txHash && e.logIndex === event.logIndex)) return;
+    this.contractEvents.push(event);
+  }
+
+  async getMarketListings(): Promise<MarketListingRecord[]> {
+    return [...this.marketListings.values()]
+      .filter((l) => l.active)
+      .sort((a, b) => (BigInt(b.listingId) > BigInt(a.listingId) ? 1 : -1));
+  }
+
+  async getMarketOffers(): Promise<MarketOfferRecord[]> {
+    return [...this.marketOffers.values()]
+      .filter((o) => o.status === "active")
+      .sort((a, b) => (BigInt(b.offerId) > BigInt(a.offerId) ? 1 : -1));
+  }
+
+  async getMarketSales(): Promise<MarketSaleRecord[]> {
+    return [...this.marketSales]
+      .sort((a, b) => Number(BigInt(b.blockNumber) - BigInt(a.blockNumber)) || b.logIndex - a.logIndex)
+      .slice(0, 100);
+  }
+
 }

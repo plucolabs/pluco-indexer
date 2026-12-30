@@ -57,4 +57,67 @@ CREATE TABLE IF NOT EXISTS sales (
 CREATE INDEX IF NOT EXISTS idx_sales_creator ON sales (creator);
 CREATE INDEX IF NOT EXISTS idx_transfers_token ON transfers (token_id);
 CREATE INDEX IF NOT EXISTS idx_pieces_owner ON pieces (owner);
+
+CREATE TABLE IF NOT EXISTS market_listings (
+  listing_id NUMERIC PRIMARY KEY,
+  collection TEXT,
+  token_id NUMERIC,
+  seller TEXT,
+  price TEXT,
+  payment_token TEXT,
+  active BOOLEAN NOT NULL DEFAULT TRUE,
+  block_number NUMERIC NOT NULL,
+  tx_hash TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS market_offers (
+  offer_id NUMERIC PRIMARY KEY,
+  collection TEXT,
+  token_id NUMERIC,
+  bidder TEXT,
+  amount TEXT,
+  payment_token TEXT,
+  expires_at NUMERIC,
+  status TEXT NOT NULL DEFAULT 'active',
+  block_number NUMERIC NOT NULL,
+  tx_hash TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS market_sales (
+  id BIGSERIAL PRIMARY KEY,
+  kind TEXT NOT NULL,
+  listing_id NUMERIC,
+  offer_id NUMERIC,
+  collection TEXT,
+  token_id NUMERIC,
+  seller TEXT,
+  buyer TEXT,
+  price TEXT NOT NULL,
+  royalty TEXT NOT NULL,
+  fee TEXT NOT NULL,
+  payment_token TEXT NOT NULL,
+  block_number NUMERIC NOT NULL,
+  tx_hash TEXT NOT NULL,
+  log_index INTEGER NOT NULL,
+  UNIQUE (tx_hash, log_index)
+);
+
+CREATE TABLE IF NOT EXISTS contract_events (
+  id BIGSERIAL PRIMARY KEY,
+  source TEXT NOT NULL,
+  event_name TEXT NOT NULL,
+  address TEXT,
+  args JSONB NOT NULL,
+  block_number NUMERIC NOT NULL,
+  tx_hash TEXT NOT NULL,
+  log_index INTEGER NOT NULL,
+  UNIQUE (tx_hash, log_index)
+);
+
+CREATE INDEX IF NOT EXISTS idx_market_listings_active ON market_listings (active, listing_id DESC);
+CREATE INDEX IF NOT EXISTS idx_market_listings_collection ON market_listings (collection, token_id);
+CREATE INDEX IF NOT EXISTS idx_market_offers_status ON market_offers (status, offer_id DESC);
+CREATE INDEX IF NOT EXISTS idx_market_offers_collection ON market_offers (collection, token_id);
+CREATE INDEX IF NOT EXISTS idx_market_sales_block ON market_sales (block_number DESC);
+CREATE INDEX IF NOT EXISTS idx_contract_events_name ON contract_events (source, event_name, block_number DESC);
 `;

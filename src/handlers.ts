@@ -6,15 +6,45 @@ export interface DecodedLog {
   blockNumber: bigint | null;
   transactionHash: string;
   logIndex: number | null;
+  /** Which unified contract emitted the log; set by the poller. */
+  source?: "storefront" | "marketplace";
+  /** Emitting contract address, when known. */
+  address?: string;
 }
+
+/**
+ * Admin/auxiliary events recorded verbatim in `contract_events` with their
+ * source, since several names (Withdrawn, FeeSet, TreasurySet,
+ * OwnershipTransferred) exist on both PlucoStorefront and PlucoMarketplace
+ * with different argument shapes.
+ */
+export const CONTRACT_EVENT_NAMES = new Set([
+  "Withdrawn",
+  "VoucherSignerSet",
+  "TreasurySet",
+  "FeeSet",
+  "RoyaltySet",
+  "RegistrySet",
+  "PaymentTokenSet",
+  "OwnershipTransferred",
+  "Paused",
+  "Unpaused",
+  "Approval",
+  "ApprovalForAll",
+  "MetadataUpdate",
+  "BatchMetadataUpdate",
+  "EIP712DomainChanged",
+]);
 
 const s = (v: unknown): string => String(v ?? "");
 const opt = (v: unknown): string | null => (v === undefined || v === null ? null : String(v));
 
 export async function applyLog(repo: Repository, log: DecodedLog): Promise<void> {
   const blockNumber = s(log.blockNumber ?? 0n);
+  const logIndex = log.logIndex ?? 0;
 
   switch (log.eventName) {
+    // ------------------------------------------------ PlucoStorefront
     case "RangeReserved": {
       await repo.upsertRange({
         rangeId: s(log.args.rangeId),
@@ -41,7 +71,7 @@ export async function applyLog(repo: Repository, log: DecodedLog): Promise<void>
         to: s(log.args.to),
         blockNumber,
         txHash: log.transactionHash,
-        logIndex: log.logIndex ?? 0,
+        logIndex,
       });
       return;
     }
@@ -54,7 +84,7 @@ export async function applyLog(repo: Repository, log: DecodedLog): Promise<void>
         fee: s(log.args.fee),
         blockNumber,
         txHash: log.transactionHash,
-        logIndex: log.logIndex ?? 0,
+        logIndex,
       });
       return;
     }
@@ -69,11 +99,123 @@ export async function applyLog(repo: Repository, log: DecodedLog): Promise<void>
         fee: s(log.args.fee),
         blockNumber,
         txHash: log.transactionHash,
-        logIndex: log.logIndex ?? 0,
+        logIndex,
       });
       return;
     }
-    default:
+
+    // ------------------------------------------------ PlucoMarketplace
+    case "Listed": {
+      await repo.upsertMarketListing({
+        listingId: s(log.args.listingId),
+        collection: s(log.args.collection),
+        tokenId: s(log.args.tokenId),
+        seller: s(log.args.seller),
+        price: s(log.args.price),
+        paymentToken: s(log.args.paymentToken),
+        active: true,
+        blockNumber,
+        txHash: log.transactionHash,
+      });
       return;
+    }
+    case "PriceUpdated": {
+      await repo.updateMarketListingPrice(
+        s(log.args.listingId),
+        s(log.args.price),
+        s(log.args.paymentToken),
+        blockNumber,
+        log.transactionHash,
+      );
+      return;
+    }
+    case "Delisted": {
+      await repo.closeMarketListing(s(log.args.listingId), blockNumber, log.transactionHash);
+      return;
+    }
+    case "Sold": {
+      const listingId = s(log.args.listingId);
+      await repo.recordMarketSale({
+        kind: "sold",
+        listingId,
+        offerId: null,
+        collection: null,
+        tokenId: null,
+        seller: null,
+        buyer: s(log.args.buyer),
+        price: s(log.args.price),
+        royalty: s(log.args.royalty),
+        fee: s(log.args.fee),
+        paymentToken: s(log.args.paymentToken),
+        blockNumber,
+        txHash: log.transactionHash,
+        logIndex,
+      });
+      await repo.closeMarketListing(listingId, blockNumber, log.transactionHash);
+      return;
+    }
+    case "OfferMade": {
+      await repo.upsertMarketOffer({
+        offerId: s(log.args.offerId),
+        collection: s(log.args.collection),
+        tokenId: s(log.args.tokenId),
+        bidder: s(log.args.bidder),
+        amount: s(log.args.amount),
+        paymentToken: s(log.args.paymentToken),
+        expiresAt: s(log.args.expiresAt),
+        status: "active",
+        blockNumber,
+        txHash: log.transactionHash,
+      });
+      return;
+    }
+    case "OfferCancelled": {
+      await repo.closeMarketOffer(s(log.args.offerId), "cancelled", blockNumber, log.transactionHash);
+      return;
+    }
+    case "OfferExpired": {
+      await repo.closeMarketOffer(s(log.args.offerId), "expired", blockNumber, log.transactionHash);
+      return;
+    }
+    case "OfferAccepted": {
+      const offerId = s(log.args.offerId);
+      await repo.recordMarketSale({
+        kind: "offerAccepted",
+        listingId: null,
+        offerId,
+        collection: null,
+        tokenId: null,
+        seller: s(log.args.seller),
+        buyer: null,
+        price: s(log.args.amount),
+        royalty: s(log.args.royalty),
+        fee: s(log.args.fee),
+        paymentToken: s(log.args.paymentToken),
+        blockNumber,
+        txHash: log.transactionHash,
+        logIndex,
+      });
+      await repo.closeMarketOffer(offerId, "accepted", blockNumber, log.transactionHash);
+      return;
+    }
+
+    default: {
+      if (CONTRACT_EVENT_NAMES.has(log.eventName) || log.source !== undefined) {
+        const args: Record<string, string> = {};
+        for (const [key, value] of Object.entries(log.args)) args[key] = s(value);
+        await repo.recordContractEvent({
+          // Withdrawn with a paymentToken can only be the marketplace;
+          // without a source hint that is the safest attribution.
+          source: log.source ?? (log.args.paymentToken !== undefined ? "marketplace" : "storefront"),
+          eventName: log.eventName,
+          address: log.address ?? null,
+          args,
+          blockNumber,
+          txHash: log.transactionHash,
+          logIndex,
+        });
+      }
+      return;
+    }
   }
 }
