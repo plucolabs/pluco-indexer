@@ -1,13 +1,18 @@
 {
   "name": "@plucolabs/pluco-indexer",
-  "version": "0.1.0",
-  "description": "Indexer for PLUCO Storefront events on Base with Postgres storage and a small read API",
+  "version": "0.2.0",
+  "description": "Indexer for Pluco Storefront and Pluco Marketplace events (pluco-core PlucoStorefront/PlucoMarketplace) on Base with Postgres storage and a small read API",
   "license": "MIT",
   "type": "module",
   "main": "./dist/main.js",
-  "files": ["dist", "CHANGELOG.md", "README.md", "LICENSE"],
+  "files": [
+    "dist",
+    "CHANGELOG.md",
+    "README.md",
+    "LICENSE"
+  ],
   "engines": {
-    "node": ">=22"
+    "node": ">=22.18"
   },
   "publishConfig": {
     "access": "public",
@@ -38,15 +43,15 @@
     "url": "https://github.com/plucolabs/pluco-indexer/issues"
   },
   "dependencies": {
-    "pg": "^8.13.0",
-    "viem": "^2.21.0"
+    "pg": "8.23.1",
+    "viem": "2.58.16"
   },
   "devDependencies": {
-    "@types/node": "^26.6.12",
-    "@types/pg": "^8.11.0",
-    "@vitest/coverage-v8": "^5.1.2",
-    "tsx": "^4.19.0",
-    "typescript": "^7.1.2",
-    "vitest": "^5.1.2"
+    "@types/node": "22.20.8",
+    "@types/pg": "8.23.1",
+    "@vitest/coverage-v8": "5.1.2",
+    "tsx": "4.23.18",
+    "typescript": "7.1.2",
+    "vitest": "5.1.2"
   }
 }

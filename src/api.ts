@@ -44,6 +44,18 @@ export function createApi(repo: Repository) {
         sendJson(res, 200, await repo.getSalesByCreator(creator));
         return;
       }
+      if (url.pathname === "/market/listings") {
+        sendJson(res, 200, await repo.getMarketListings());
+        return;
+      }
+      if (url.pathname === "/market/offers") {
+        sendJson(res, 200, await repo.getMarketOffers());
+        return;
+      }
+      if (url.pathname === "/market/sales") {
+        sendJson(res, 200, await repo.getMarketSales());
+        return;
+      }
       if (url.pathname === "/listings") {
         const listings = await repo.getListings();
         sendJson(

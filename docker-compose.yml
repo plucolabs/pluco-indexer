@@ -20,11 +20,12 @@ services:
     working_dir: /app
     volumes:
       - .:/app
-    command: sh -c "npm install && npm run build && npm start"
+    command: sh -c "npm ci && npm run build && npm start"
     environment:
       DATABASE_URL: postgres://pluco:pluco@postgres:5432/pluco
       BASE_RPC_URL: https://mainnet.base.org
       STOREFRONT_ADDRESS: ${STOREFRONT_ADDRESS:-}
+      MARKETPLACE_ADDRESS: ${MARKETPLACE_ADDRESS:-}
       START_BLOCK: ${START_BLOCK:-0}
       PORT: 8787
     ports:
