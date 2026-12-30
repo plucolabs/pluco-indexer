@@ -85,6 +85,14 @@ export interface Repository {
   closeMarketOffer(offerId: string, status: Exclude<MarketOfferStatus, "active">, blockNumber: string, txHash: string): Promise<void>;
   recordMarketSale(sale: MarketSaleRecord): Promise<void>;
   recordContractEvent(event: ContractEventRecord): Promise<void>;
+  ensureCollection(collection: EnsureCollectionRecord): Promise<void>;
+  setCollectionActive(address: string, active: boolean): Promise<void>;
+  getCollections(): Promise<CollectionRecord[]>;
+  setCollectionCursor(address: string, block: bigint): Promise<void>;
+  recordCollectionTransfer(transfer: CollectionTransferRecord): Promise<void>;
+  revertCollectionTransfer(txHash: string, logIndex: number): Promise<void>;
+  getCollectionToken(collection: string, tokenId: string): Promise<CollectionToken | null>;
+  getCollectionTokens(collection: string): Promise<CollectionToken[]>;
   getMarketListings(): Promise<MarketListingRecord[]>;
   getMarketOffers(): Promise<MarketOfferRecord[]>;
   getMarketSales(): Promise<MarketSaleRecord[]>;
@@ -149,11 +157,52 @@ export interface MarketSaleRecord {
  * approvals, metadata updates) recorded verbatim with their source.
  */
 export interface ContractEventRecord {
-  source: "storefront" | "marketplace";
+  source: "storefront" | "marketplace" | "registry" | "factory" | "collection";
   eventName: string;
   address: string | null;
   args: Record<string, string>;
   blockNumber: string;
   txHash: string;
   logIndex: number;
+}
+
+export type CollectionSource = "registry" | "factory" | "marketplace" | "config";
+
+/** Input for discovering a collection contract whose Transfer logs are watched. */
+export interface EnsureCollectionRecord {
+  address: string;
+  creator: string | null;
+  name: string | null;
+  category: string | null;
+  source: CollectionSource;
+  discoveredBlock: string;
+  /** First block to scan for this collection's transfers (its cursor starts one below). */
+  startBlock: string;
+}
+
+/** One row of `collections`: a discovered ERC-721 collection + its own resumable cursor. */
+export interface CollectionRecord {
+  address: string;
+  creator: string | null;
+  name: string | null;
+  category: string | null;
+  source: CollectionSource;
+  active: boolean;
+  discoveredBlock: string;
+  lastIndexedBlock: string | null;
+}
+
+/** A Transfer log emitted by an individual collection contract. */
+export interface CollectionTransferRecord extends TransferRecord {
+  collection: string;
+}
+
+/** Current owner of one token in one collection, from its latest watched Transfer. */
+export interface CollectionToken {
+  collection: string;
+  tokenId: string;
+  owner: string;
+  updatedBlock: string;
+  updatedLogIndex: number;
+  txHash: string;
 }

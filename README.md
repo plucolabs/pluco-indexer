@@ -5,7 +5,7 @@
 [![Node](https://img.shields.io/badge/Node-22-339933?logo=node.js)](package.json)
 [![Postgres](https://img.shields.io/badge/Postgres-16-4169E1?logo=postgresql)](docker-compose.yml)
 
-Node + TypeScript service watching the unified pluco-core contracts on Base — `PlucoStorefront` (`RangeReserved`, `Mint`, `VoucherRedeemed`, `VoucherInvalidated`, `Transfer`, plus admin events) and, when `MARKETPLACE_ADDRESS` is set, `PlucoMarketplace` (`Listed`, `PriceUpdated`, `Delisted`, `Sold`, `OfferMade`, `OfferCancelled`, `OfferExpired`, `OfferAccepted`, plus admin events) — writing them to Postgres with an auto-applied schema migration, and exposing a small read API. Both contracts are polled in configurable chunks under one `sync_state` cursor, logs are applied in chain order across contracts, and duplicate transfers/sales are skipped by transaction hash and log index. Event signatures are drift-tested against the pluco-core forge artifacts when a sibling core build is present (`test/events.test.ts`).
+Node + TypeScript service watching the unified pluco-core contracts on Base — `PlucoStorefront` (`RangeReserved`, `Mint`, `VoucherRedeemed`, `VoucherInvalidated`, `Transfer`, plus admin events) and, when `MARKETPLACE_ADDRESS` is set, `PlucoMarketplace` (`Listed`, `PriceUpdated`, `Delisted`, `Sold`, `OfferMade`, `OfferCancelled`, `OfferExpired`, `OfferAccepted`, plus admin events) — writing them to Postgres with an auto-applied schema migration, and exposing a small read API. Both contracts are polled in configurable chunks under one `sync_state` cursor, logs are applied in chain order across contracts, and duplicate transfers/sales are skipped by transaction hash and log index. Individual collection contracts are also watched: collections discovered via `PlucoRegistry` (`REGISTRY_ADDRESS`), `PlucoFactory` (`FACTORY_ADDRESS`), marketplace listings/offers, or `COLLECTION_ADDRESSES` each get their own resumable cursor, and their ERC-721 `Transfer` logs keep `collection_tokens.owner` current through secondary sales. Event signatures are drift-tested against the pluco-core forge artifacts when a sibling core build is present (`test/events.test.ts`).
 
 ## Run locally
 
@@ -22,6 +22,10 @@ STOREFRONT_ADDRESS=0x... START_BLOCK=0 npm run dev
 - `DATABASE_URL` — Postgres connection string (required)
 - `STOREFRONT_ADDRESS` — PlucoStorefront address (required)
 - `MARKETPLACE_ADDRESS` — PlucoMarketplace address (optional; enables marketplace listing/offer/sale indexing)
+- `REGISTRY_ADDRESS` — PlucoRegistry address (optional; `CollectionRegistered` discovers collections to watch)
+- `FACTORY_ADDRESS` — PlucoFactory address (optional; `CollectionCreated` discovers collections to watch)
+- `COLLECTION_ADDRESSES` — extra collection contracts to watch, comma-separated (optional)
+- `CONFIRMATIONS` — blocks to stay behind head for reorg safety (default `0`)
 - `BASE_RPC_URL` — Base RPC endpoint (default `https://mainnet.base.org`)
 - `START_BLOCK` — first block to index (default `0`)
 - `CHUNK_SIZE` — blocks per `getLogs` call (default `2000`)
@@ -38,6 +42,8 @@ curl http://localhost:8787/listings
 curl http://localhost:8787/market/listings
 curl http://localhost:8787/market/offers
 curl http://localhost:8787/market/sales
+curl http://localhost:8787/collections
+curl http://localhost:8787/collections/0x00000000000000000000000000000000000000aa/tokens/1
 ```
 
 - `GET /health` — `{ "ok": true }`
@@ -47,12 +53,15 @@ curl http://localhost:8787/market/sales
 - `GET /market/listings` — active PlucoMarketplace listings
 - `GET /market/offers` — active PlucoMarketplace offers
 - `GET /market/sales` — latest 100 marketplace sales (`Sold` + `OfferAccepted`); fields the event does not carry (collection/tokenId/seller or bidder) are enriched from the indexed listing/offer when known, otherwise `null`
+- `GET /collections` — discovered/configured collections with their per-collection cursors
+- `GET /collections/:address/tokens` — current owners for a collection's tokens
+- `GET /collections/:address/tokens/:tokenId` — current owner row, or 404 when unknown
 
 ## Data model
 
-Tables are created by `src/schema.ts`: `ranges` (one row per reserved voucher range), `pieces` (current owner, creator, mint metadata), `transfers` (deduplicated by `tx_hash`, `log_index`), `sales` (storefront voucher sales, deduplicated the same way), `market_listings` / `market_offers` (current marketplace state; block-number-guarded upserts so replays cannot resurrect closed rows), `market_sales` (deduplicated marketplace sales), `contract_events` (admin/auxiliary events from either contract — `Withdrawn`, `FeeSet`, `TreasurySet`, `RoyaltySet`, `VoucherSignerSet`, `RegistrySet`, `PaymentTokenSet`, `OwnershipTransferred`, `Paused`/`Unpaused`, approvals, metadata updates — recorded verbatim with their `source`, since several names exist on both contracts with different shapes) and `sync_state` (`last_indexed_block` cursor).
+Tables are created by `src/schema.ts`: `ranges` (one row per reserved voucher range), `pieces` (current owner, creator, mint metadata), `transfers` (deduplicated by `tx_hash`, `log_index`), `sales` (storefront voucher sales, deduplicated the same way), `market_listings` / `market_offers` (current marketplace state; block-number-guarded upserts so replays cannot resurrect closed rows), `market_sales` (deduplicated marketplace sales), `contract_events` (admin/auxiliary events recorded verbatim with their `source`), `collections` (discovered collection contracts, each with its own `last_indexed_block` cursor), `collection_transfers` (per-collection Transfer logs, deduplicated by `tx_hash`, `log_index`), `collection_tokens` (current owner per collection token, chain-order guarded so secondary sales win and replays cannot overwrite) and `sync_state` (`last_indexed_block` cursor).
 
-Not indexed: `Transfer` events from individual collection contracts (only the storefront's own ERC-721 transfers are watched), so secondary-market ownership changes appear in `market_sales` but do not rewrite `pieces.owner`. Add collection addresses to the poll targets if that becomes needed.
+Collection discovery: registry/factory events, marketplace `Listed`/`OfferMade`, and `COLLECTION_ADDRESSES`. A newly discovered collection backfills transfers from `START_BLOCK` under its own cursor (batched with other collections sharing that cursor), so set `START_BLOCK` at or before the earliest collection activity you need. Reorg-removed Transfer logs revert ownership to the previous transfer; `CONFIRMATIONS` additionally keeps indexing behind head. `getLogs` range caps halve the chunk recursively and rate limits retry with backoff — cursors never advance past a failed range.
 
 ## Scripts
 

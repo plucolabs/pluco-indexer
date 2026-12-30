@@ -16,7 +16,10 @@ api.listen(config.port, () => {
   console.log(
     `pluco-indexer api listening on :${config.port} ` +
       `(storefront ${config.storefrontAddress}` +
-      `${config.marketplaceAddress ? `, marketplace ${config.marketplaceAddress}` : ", marketplace not configured"})`,
+      `${config.marketplaceAddress ? `, marketplace ${config.marketplaceAddress}` : ", marketplace not configured"}` +
+      `${config.registryAddress ? `, registry ${config.registryAddress}` : ""}` +
+      `${config.factoryAddress ? `, factory ${config.factoryAddress}` : ""}` +
+      `${config.collectionAddresses?.length ? `, ${config.collectionAddresses.length} configured collection(s)` : ""})`,
   );
 });
 

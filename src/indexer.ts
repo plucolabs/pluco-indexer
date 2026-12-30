@@ -101,14 +101,56 @@ export const MARKETPLACE_EVENTS = [
   UNPAUSED,
 ] as const;
 
+// ------------------------------------------------------------- PlucoRegistry
+export const COLLECTION_REGISTERED = parseAbiItem(
+  "event CollectionRegistered(address indexed collection, address indexed artist, string name, string category)",
+);
+export const COLLECTION_STATUS_CHANGED = parseAbiItem("event CollectionStatusChanged(address indexed collection, bool active)");
+export const COLLECTION_METADATA_UPDATED = parseAbiItem("event CollectionMetadataUpdated(address indexed collection, string metadataURI)");
+export const COLLECTION_ARTIST_CHANGED = parseAbiItem(
+  "event CollectionArtistChanged(address indexed collection, address indexed previousArtist, address indexed newArtist)",
+);
+export const REGISTRAR_SET = parseAbiItem("event RegistrarSet(address indexed registrar, bool authorized)");
+
+export const REGISTRY_EVENTS = [
+  COLLECTION_REGISTERED,
+  COLLECTION_STATUS_CHANGED,
+  COLLECTION_METADATA_UPDATED,
+  COLLECTION_ARTIST_CHANGED,
+  REGISTRAR_SET,
+  OWNERSHIP_TRANSFERRED,
+] as const;
+
+// -------------------------------------------------------------- PlucoFactory
+export const COLLECTION_CREATED = parseAbiItem(
+  "event CollectionCreated(address indexed collection, address indexed creator, string name, string symbol)",
+);
+
+export const FACTORY_EVENTS = [COLLECTION_CREATED, TREASURY_SET, FEE_SET, OWNERSHIP_TRANSFERRED] as const;
+
+/** Transfer logs watched on every discovered collection contract. */
+export const COLLECTION_EVENTS = [TRANSFER] as const;
+
 export interface IndexerConfig {
   rpcUrl: string;
   /** PlucoStorefront address (required). */
   storefrontAddress: `0x${string}`;
   /** PlucoMarketplace address; when set, its events are indexed in the same pass/cursor. */
   marketplaceAddress?: `0x${string}`;
+  /** PlucoRegistry address; CollectionRegistered discovers collections to watch. */
+  registryAddress?: `0x${string}`;
+  /** PlucoFactory address; CollectionCreated discovers collections to watch. */
+  factoryAddress?: `0x${string}`;
+  /** Extra collection contracts to watch for Transfer logs, beyond discovered ones. */
+  collectionAddresses?: `0x${string}`[];
   startBlock: bigint;
   chunkSize: bigint;
+  /** Blocks to stay behind head so shallow reorgs settle before indexing (default 0). */
+  confirmations?: bigint;
+  /** Base delay for rate-limit/timeout retries, doubled per attempt (default 500ms). */
+  retryDelayMs?: number;
+  /** Max retries for rate-limit/timeout getLogs failures (default 5). */
+  maxRetries?: number;
 }
 
 export function createPublicBaseClient(rpcUrl: string) {
@@ -124,12 +166,164 @@ function assertConfig(config: IndexerConfig): void {
   if (config.marketplaceAddress !== undefined && !isAddress(config.marketplaceAddress, { strict: false })) {
     throw new Error("Invalid marketplaceAddress: expected a 20-byte hex address");
   }
+  for (const [name, value] of [
+    ["registryAddress", config.registryAddress],
+    ["factoryAddress", config.factoryAddress],
+  ] as const) {
+    if (value !== undefined && !isAddress(value, { strict: false })) {
+      throw new Error(`Invalid ${name}: expected a 20-byte hex address`);
+    }
+  }
+  for (const address of config.collectionAddresses ?? []) {
+    if (!isAddress(address, { strict: false })) {
+      throw new Error("Invalid collectionAddresses: expected 20-byte hex addresses");
+    }
+  }
+  if (config.confirmations !== undefined && (typeof config.confirmations !== "bigint" || config.confirmations < 0n)) {
+    throw new Error("Invalid confirmations: expected a non-negative bigint");
+  }
   if (typeof config.startBlock !== "bigint" || config.startBlock < 0n) {
     throw new Error("Invalid startBlock: expected a non-negative bigint");
   }
   // A zero/negative chunk would never advance the cursor.
   if (typeof config.chunkSize !== "bigint" || config.chunkSize <= 0n) {
     throw new Error("Invalid chunkSize: expected a positive bigint");
+  }
+}
+
+interface GetLogsParams {
+  address: `0x${string}` | `0x${string}`[];
+  events: never;
+  fromBlock: bigint;
+  toBlock: bigint;
+}
+
+function errorText(error: unknown): string {
+  if (error instanceof Error) {
+    const cause = (error as { cause?: unknown }).cause;
+    return `${error.message} ${cause instanceof Error ? cause.message : ""}`.toLowerCase();
+  }
+  return String(error).toLowerCase();
+}
+
+const RANGE_ERROR = /block range|range too|too many (results|logs)|result limit|exceeds.*limit|maximum.*blocks|query returned more/;
+const RETRYABLE_ERROR = /429|rate.?limit|too many requests|timeout|timed out|temporarily|econnreset|etimedout|502|503|504/;
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * getLogs that survives real RPC behavior: oversized ranges are halved
+ * recursively (public Base RPC caps range/results), and rate-limit/timeout
+ * failures retry with exponential backoff. Other errors propagate so the
+ * cursor never advances past unindexed blocks.
+ */
+async function getLogsResilient(
+  client: IndexerClient,
+  params: GetLogsParams,
+  config: IndexerConfig,
+  attempt = 0,
+): Promise<Array<Record<string, unknown>>> {
+  try {
+    return (await client.getLogs(params as never)) as Array<Record<string, unknown>>;
+  } catch (error) {
+    const text = errorText(error);
+    if (RANGE_ERROR.test(text) && params.fromBlock < params.toBlock) {
+      const mid = params.fromBlock + (params.toBlock - params.fromBlock) / 2n;
+      const first = await getLogsResilient(client, { ...params, toBlock: mid }, config);
+      const second = await getLogsResilient(client, { ...params, fromBlock: mid + 1n }, config);
+      return [...first, ...second];
+    }
+    const maxRetries = config.maxRetries ?? 5;
+    if (RETRYABLE_ERROR.test(text) && attempt < maxRetries) {
+      await sleep((config.retryDelayMs ?? 500) * 2 ** attempt);
+      return getLogsResilient(client, params, config, attempt + 1);
+    }
+    throw error;
+  }
+}
+
+function decodeLogs(
+  logs: Array<Record<string, unknown>>,
+  source: "storefront" | "marketplace" | "registry" | "factory" | "collection",
+  fallbackAddress: string,
+  config: IndexerConfig,
+): Array<Parameters<typeof applyLog>[1]> {
+  const decoded: Array<Parameters<typeof applyLog>[1]> = [];
+  for (const log of logs) {
+    if (!log.eventName) continue;
+    decoded.push({
+      eventName: log.eventName as string,
+      args: (log.args ?? {}) as Record<string, unknown>,
+      blockNumber: (log.blockNumber as bigint | null) ?? null,
+      transactionHash: (log.transactionHash as string | null) ?? "",
+      logIndex: (log.logIndex as number | null) ?? null,
+      source,
+      address: (log.address as string | undefined) ?? fallbackAddress,
+      removed: log.removed === true,
+      startBlock: config.startBlock,
+    });
+  }
+  return decoded;
+}
+
+function sortDecoded(decoded: Array<Parameters<typeof applyLog>[1]>): void {
+  decoded.sort((a, b) => {
+    const byBlock = Number((a.blockNumber ?? 0n) - (b.blockNumber ?? 0n));
+    return byBlock !== 0 ? byBlock : (a.logIndex ?? 0) - (b.logIndex ?? 0);
+  });
+}
+
+/**
+ * Watch Transfer logs on every discovered/configured collection contract.
+ * Each collection has its own resumable cursor (`collections.last_indexed_block`);
+ * collections sharing a cursor are fetched in one batched getLogs call.
+ * Secondary-sale transfers therefore rewrite `collection_tokens.owner`.
+ */
+async function pollCollections(
+  repo: Repository,
+  client: IndexerClient,
+  config: IndexerConfig,
+  head: bigint,
+): Promise<void> {
+  const known = new Set(
+    [config.storefrontAddress, config.marketplaceAddress, config.registryAddress, config.factoryAddress]
+      .filter(Boolean)
+      .map((a) => (a as string).toLowerCase()),
+  );
+  for (const address of config.collectionAddresses ?? []) {
+    if (known.has(address.toLowerCase())) continue;
+    await repo.ensureCollection({
+      address,
+      creator: null,
+      name: null,
+      category: null,
+      source: "config",
+      discoveredBlock: config.startBlock.toString(),
+      startBlock: config.startBlock.toString(),
+    });
+  }
+
+  for (;;) {
+    const pending = (await repo.getCollections()).filter(
+      (c) => !known.has(c.address.toLowerCase()) && (c.lastIndexedBlock === null || BigInt(c.lastIndexedBlock) < head),
+    );
+    if (pending.length === 0) return;
+    const cursorOf = (c: (typeof pending)[number]) =>
+      c.lastIndexedBlock === null ? config.startBlock - 1n : BigInt(c.lastIndexedBlock);
+    const minCursor = pending.reduce((min, c) => (cursorOf(c) < min ? cursorOf(c) : min), cursorOf(pending[0]));
+    const group = pending.filter((c) => cursorOf(c) === minCursor);
+    const from = minCursor + 1n;
+    const to = from + config.chunkSize - 1n > head ? head : from + config.chunkSize - 1n;
+    const addresses = group.map((c) => c.address as `0x${string}`);
+    const logs = await getLogsResilient(
+      client,
+      { address: addresses.length === 1 ? addresses[0] : addresses, events: COLLECTION_EVENTS as never, fromBlock: from, toBlock: to },
+      config,
+    );
+    const decoded = decodeLogs(logs, "collection", addresses[0], config);
+    sortDecoded(decoded);
+    for (const log of decoded) await applyLog(repo, log);
+    for (const collection of group) await repo.setCollectionCursor(collection.address, to);
   }
 }
 
@@ -140,54 +334,52 @@ export async function pollOnce(
   latestBlock?: bigint,
 ): Promise<bigint> {
   assertConfig(config);
-  const head = latestBlock ?? (await client.getBlockNumber());
+  const headRaw = latestBlock ?? (await client.getBlockNumber());
+  const confirmations = config.confirmations ?? 0n;
+  const head = headRaw > confirmations ? headRaw - confirmations : 0n;
   const cursor = await repo.getCursor();
   let from = cursor === null ? config.startBlock : cursor + 1n;
-  if (from > head) return head;
 
-  const targets = [
-    { source: "storefront" as const, address: config.storefrontAddress, events: STOREFRONT_EVENTS },
-    ...(config.marketplaceAddress
-      ? [{ source: "marketplace" as const, address: config.marketplaceAddress, events: MARKETPLACE_EVENTS }]
-      : []),
-  ];
+  if (from <= head) {
+    const targets = [
+      { source: "storefront" as const, address: config.storefrontAddress, events: STOREFRONT_EVENTS },
+      ...(config.marketplaceAddress
+        ? [{ source: "marketplace" as const, address: config.marketplaceAddress, events: MARKETPLACE_EVENTS }]
+        : []),
+      ...(config.registryAddress
+        ? [{ source: "registry" as const, address: config.registryAddress, events: REGISTRY_EVENTS }]
+        : []),
+      ...(config.factoryAddress
+        ? [{ source: "factory" as const, address: config.factoryAddress, events: FACTORY_EVENTS }]
+        : []),
+    ];
 
-  while (from <= head) {
-    const to = from + config.chunkSize - 1n > head ? head : from + config.chunkSize - 1n;
-    const decoded: Array<Parameters<typeof applyLog>[1]> = [];
+    while (from <= head) {
+      const to = from + config.chunkSize - 1n > head ? head : from + config.chunkSize - 1n;
+      const decoded: Array<Parameters<typeof applyLog>[1]> = [];
 
-    for (const target of targets) {
-      const logs = await client.getLogs({
-        address: target.address,
-        events: target.events as never,
-        fromBlock: from,
-        toBlock: to,
-      });
-      for (const log of logs as Array<Record<string, unknown>>) {
-        if (!log.eventName) continue;
-        decoded.push({
-          eventName: log.eventName as string,
-          args: (log.args ?? {}) as Record<string, unknown>,
-          blockNumber: (log.blockNumber as bigint | null) ?? null,
-          transactionHash: (log.transactionHash as string | null) ?? "",
-          logIndex: (log.logIndex as number | null) ?? null,
-          source: target.source,
-          address: target.address,
-        });
+      for (const target of targets) {
+        const logs = await getLogsResilient(
+          client,
+          { address: target.address, events: target.events as never, fromBlock: from, toBlock: to },
+          config,
+        );
+        decoded.push(...decodeLogs(logs, target.source, target.address, config));
       }
+
+      // Apply in chain order across contracts (logIndex is global per
+      // block), so e.g. Listed lands before its Sold in the same chunk.
+      sortDecoded(decoded);
+      for (const log of decoded) await applyLog(repo, log);
+
+      await repo.setCursor(to);
+      from = to + 1n;
     }
-
-    // Apply in chain order across both contracts (logIndex is global per
-    // block), so e.g. Listed lands before its Sold in the same chunk.
-    decoded.sort((a, b) => {
-      const byBlock = Number((a.blockNumber ?? 0n) - (b.blockNumber ?? 0n));
-      return byBlock !== 0 ? byBlock : (a.logIndex ?? 0) - (b.logIndex ?? 0);
-    });
-    for (const log of decoded) await applyLog(repo, log);
-
-    await repo.setCursor(to);
-    from = to + 1n;
   }
 
-  return head;
+  // Collections discovered above (or lagging from earlier polls) catch up
+  // under their own cursors; a failure here leaves their cursors untouched.
+  await pollCollections(repo, client, config, head);
+
+  return confirmations > 0n ? head : headRaw;
 }

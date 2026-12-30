@@ -44,10 +44,25 @@ export function parseConfig(env: Record<string, string | undefined> = process.en
   const chunkSize = parseBigIntEnv(env, "CHUNK_SIZE", "2000");
   if (chunkSize <= 0n) throw new Error("CHUNK_SIZE must be greater than zero");
 
+  const collectionAddresses = (env.COLLECTION_ADDRESSES ?? "")
+    .split(",")
+    .map((a) => a.trim())
+    .filter(Boolean)
+    .map((a) => {
+      if (!isAddress(a, { strict: false })) {
+        throw new Error(`COLLECTION_ADDRESSES must be comma-separated 20-byte hex addresses, got ${JSON.stringify(a)}`);
+      }
+      return a as `0x${string}`;
+    });
+
   return {
     rpcUrl: env.BASE_RPC_URL?.trim() || "https://mainnet.base.org",
     storefrontAddress: parseAddressEnv(env, "STOREFRONT_ADDRESS", true) as `0x${string}`,
     marketplaceAddress: parseAddressEnv(env, "MARKETPLACE_ADDRESS", false),
+    registryAddress: parseAddressEnv(env, "REGISTRY_ADDRESS", false),
+    factoryAddress: parseAddressEnv(env, "FACTORY_ADDRESS", false),
+    collectionAddresses,
+    confirmations: parseBigIntEnv(env, "CONFIRMATIONS", "0"),
     startBlock: parseBigIntEnv(env, "START_BLOCK", "0"),
     chunkSize,
     databaseUrl,

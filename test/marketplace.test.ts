@@ -143,7 +143,7 @@ describe("PlucoMarketplace event handlers", () => {
       startBlock: 5n,
       chunkSize: 10n,
     });
-    expect(calls).toHaveLength(2);
+    expect(calls).toHaveLength(3); // storefront + marketplace + discovered collection Transfer watch
     expect(await repo.getCursor()).toBe(10n);
     const sales = await repo.getMarketSales();
     expect(sales[0].collection).toBe(COLLECTION);

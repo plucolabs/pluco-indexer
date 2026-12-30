@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.0
+
+- Collection Transfer watching: collections are discovered from `PlucoRegistry.CollectionRegistered` (`REGISTRY_ADDRESS`), `PlucoFactory.CollectionCreated` (`FACTORY_ADDRESS`), marketplace `Listed`/`OfferMade`, or `COLLECTION_ADDRESSES` config, and each collection's ERC-721 `Transfer` logs are polled under its own resumable cursor (`collections.last_indexed_block`, batched by shared cursor). Secondary-sale transfers rewrite `collection_tokens.owner` (chain-order guarded, so replays cannot overwrite newer owners); reorg-removed logs revert ownership to the previous transfer. New tables `collections`, `collection_transfers`, `collection_tokens`; new API `/collections`, `/collections/:address/tokens`, `/collections/:address/tokens/:tokenId`.
+- RPC resilience for every `getLogs`: oversized ranges halve recursively, rate-limit/timeout failures retry with exponential backoff; other errors still abort without advancing cursors. Optional `CONFIRMATIONS` keeps indexing behind head.
+
 ## 0.2.0
 
 - Aligned to the unified pluco-core contracts: storefront references renamed from the previous storefront contract to `PlucoStorefront`, and all of its events are now indexed (admin events recorded in `contract_events`).

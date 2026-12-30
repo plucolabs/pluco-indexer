@@ -7,7 +7,11 @@ export interface DecodedLog {
   transactionHash: string;
   logIndex: number | null;
   /** Which unified contract emitted the log; set by the poller. */
-  source?: "storefront" | "marketplace";
+  source?: "storefront" | "marketplace" | "registry" | "factory" | "collection";
+  /** True when the RPC reports the log as removed by a reorg. */
+  removed?: boolean;
+  /** Operator start block; newly discovered collections scan transfers from here. */
+  startBlock?: bigint;
   /** Emitting contract address, when known. */
   address?: string;
 }
@@ -34,6 +38,9 @@ export const CONTRACT_EVENT_NAMES = new Set([
   "MetadataUpdate",
   "BatchMetadataUpdate",
   "EIP712DomainChanged",
+  "CollectionMetadataUpdated",
+  "CollectionArtistChanged",
+  "RegistrarSet",
 ]);
 
 const s = (v: unknown): string => String(v ?? "");
@@ -42,6 +49,26 @@ const opt = (v: unknown): string | null => (v === undefined || v === null ? null
 export async function applyLog(repo: Repository, log: DecodedLog): Promise<void> {
   const blockNumber = s(log.blockNumber ?? 0n);
   const logIndex = log.logIndex ?? 0;
+  const collectionStart = s(log.startBlock ?? log.blockNumber ?? 0n);
+  const discover = async (
+    address: unknown,
+    source: "registry" | "factory" | "marketplace",
+    creator: unknown,
+    name: unknown,
+    category: unknown,
+  ): Promise<void> => {
+    const addr = s(address);
+    if (!/^0x[0-9a-fA-F]{40}$/.test(addr)) return;
+    await repo.ensureCollection({
+      address: addr,
+      creator: opt(creator),
+      name: opt(name),
+      category: opt(category),
+      source,
+      discoveredBlock: blockNumber,
+      startBlock: collectionStart,
+    });
+  };
 
   switch (log.eventName) {
     // ------------------------------------------------ PlucoStorefront
@@ -65,6 +92,22 @@ export async function applyLog(repo: Repository, log: DecodedLog): Promise<void>
       return;
     }
     case "Transfer": {
+      if (log.source === "collection") {
+        if (log.removed) {
+          await repo.revertCollectionTransfer(log.transactionHash, logIndex);
+          return;
+        }
+        await repo.recordCollectionTransfer({
+          collection: s(log.address),
+          tokenId: s(log.args.tokenId),
+          from: s(log.args.from),
+          to: s(log.args.to),
+          blockNumber,
+          txHash: log.transactionHash,
+          logIndex,
+        });
+        return;
+      }
       await repo.recordTransfer({
         tokenId: s(log.args.tokenId),
         from: s(log.args.from),
@@ -104,8 +147,40 @@ export async function applyLog(repo: Repository, log: DecodedLog): Promise<void>
       return;
     }
 
+    // ------------------------------------------- PlucoRegistry / PlucoFactory
+    case "CollectionRegistered": {
+      await discover(log.args.collection, "registry", log.args.artist, log.args.name, log.args.category);
+      return;
+    }
+    case "CollectionCreated": {
+      await discover(log.args.collection, "factory", log.args.creator, log.args.name, null);
+      return;
+    }
+    case "CollectionStatusChanged": {
+      await discover(log.args.collection, "registry", null, null, null);
+      await repo.setCollectionActive(s(log.args.collection), log.args.active === true || log.args.active === "true");
+      return;
+    }
+    case "CollectionMetadataUpdated":
+    case "CollectionArtistChanged": {
+      await discover(log.args.collection, "registry", log.args.newArtist ?? null, null, null);
+      const args: Record<string, string> = {};
+      for (const [key, value] of Object.entries(log.args)) args[key] = s(value);
+      await repo.recordContractEvent({
+        source: "registry",
+        eventName: log.eventName,
+        address: log.address ?? null,
+        args,
+        blockNumber,
+        txHash: log.transactionHash,
+        logIndex,
+      });
+      return;
+    }
+
     // ------------------------------------------------ PlucoMarketplace
     case "Listed": {
+      await discover(log.args.collection, "marketplace", null, null, null);
       await repo.upsertMarketListing({
         listingId: s(log.args.listingId),
         collection: s(log.args.collection),
@@ -155,6 +230,7 @@ export async function applyLog(repo: Repository, log: DecodedLog): Promise<void>
       return;
     }
     case "OfferMade": {
+      await discover(log.args.collection, "marketplace", null, null, null);
       await repo.upsertMarketOffer({
         offerId: s(log.args.offerId),
         collection: s(log.args.collection),

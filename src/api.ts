@@ -44,6 +44,25 @@ export function createApi(repo: Repository) {
         sendJson(res, 200, await repo.getSalesByCreator(creator));
         return;
       }
+      if (url.pathname === "/collections") {
+        sendJson(res, 200, await repo.getCollections());
+        return;
+      }
+      const collectionTokensMatch = url.pathname.match(/^\/collections\/(0x[0-9a-fA-F]{40})\/tokens$/);
+      if (collectionTokensMatch) {
+        sendJson(res, 200, await repo.getCollectionTokens(collectionTokensMatch[1]));
+        return;
+      }
+      const collectionTokenMatch = url.pathname.match(/^\/collections\/(0x[0-9a-fA-F]{40})\/tokens\/(\d+)$/);
+      if (collectionTokenMatch) {
+        const token = await repo.getCollectionToken(collectionTokenMatch[1], collectionTokenMatch[2]);
+        if (!token) {
+          sendJson(res, 404, { error: "collection token not found" });
+          return;
+        }
+        sendJson(res, 200, token);
+        return;
+      }
       if (url.pathname === "/market/listings") {
         sendJson(res, 200, await repo.getMarketListings());
         return;

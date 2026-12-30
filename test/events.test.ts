@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { MARKETPLACE_EVENTS, STOREFRONT_EVENTS } from "../src/indexer.js";
+import { FACTORY_EVENTS, MARKETPLACE_EVENTS, REGISTRY_EVENTS, STOREFRONT_EVENTS } from "../src/indexer.js";
 
 /**
  * Event-signature drift guard against the unified pluco-core build. Runs
@@ -13,6 +13,8 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const coreOut = resolve(root, process.env.PLUCO_CORE_OUT ?? "../pluco-core/out");
 const storefrontArtifact = resolve(coreOut, "PlucoStorefront.sol/PlucoStorefront.json");
 const marketplaceArtifact = resolve(coreOut, "PlucoMarketplace.sol/PlucoMarketplace.json");
+const registryArtifact = resolve(coreOut, "PlucoRegistry.sol/PlucoRegistry.json");
+const factoryArtifact = resolve(coreOut, "PlucoFactory.sol/PlucoFactory.json");
 const hasArtifacts = existsSync(storefrontArtifact) && existsSync(marketplaceArtifact);
 
 type AbiEvent = { type: string; name: string; inputs?: Array<{ name: string; type: string; indexed?: boolean }> };
@@ -39,6 +41,8 @@ describe("event alignment with pluco-core", () => {
     for (const name of ["Listed", "PriceUpdated", "Delisted", "Sold", "OfferMade", "OfferCancelled", "OfferExpired", "OfferAccepted", "Withdrawn", "PaymentTokenSet"]) {
       expect(marketplace).toContain(name);
     }
+    expect(REGISTRY_EVENTS.map((e) => e.name)).toContain("CollectionRegistered");
+    expect(FACTORY_EVENTS.map((e) => e.name)).toContain("CollectionCreated");
   });
 
   it.skipIf(!hasArtifacts)("matches every PlucoStorefront event signature in the core artifact", () => {
@@ -47,5 +51,13 @@ describe("event alignment with pluco-core", () => {
 
   it.skipIf(!hasArtifacts)("matches every PlucoMarketplace event signature in the core artifact", () => {
     expect(MARKETPLACE_EVENTS.map((e) => signature(e as AbiEvent)).sort()).toEqual(artifactEvents(marketplaceArtifact));
+  });
+
+  it.skipIf(!hasArtifacts || !existsSync(registryArtifact))("matches every PlucoRegistry event signature in the core artifact", () => {
+    expect(REGISTRY_EVENTS.map((e) => signature(e as AbiEvent)).sort()).toEqual(artifactEvents(registryArtifact));
+  });
+
+  it.skipIf(!hasArtifacts || !existsSync(factoryArtifact))("matches every PlucoFactory event signature in the core artifact", () => {
+    expect(FACTORY_EVENTS.map((e) => signature(e as AbiEvent)).sort()).toEqual(artifactEvents(factoryArtifact));
   });
 });

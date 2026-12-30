@@ -1,7 +1,11 @@
 import type { Pool } from "pg";
 import { INIT_SQL } from "./schema.js";
 import type {
+  CollectionRecord,
+  CollectionToken,
+  CollectionTransferRecord,
   ContractEventRecord,
+  EnsureCollectionRecord,
   Listing,
   MarketListingRecord,
   MarketOfferRecord,
@@ -260,6 +264,107 @@ export class PgRepository implements Repository {
     return result.rows as MarketSaleRecord[];
   }
 
+  async ensureCollection(collection: EnsureCollectionRecord): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO collections (address, creator, name, category, source, active, discovered_block, last_indexed_block)
+       VALUES (lower($1),$2,$3,$4,$5,TRUE,$6,$7::numeric - 1)
+       ON CONFLICT (address) DO UPDATE SET
+         creator = COALESCE(collections.creator, EXCLUDED.creator),
+         name = COALESCE(collections.name, EXCLUDED.name),
+         category = COALESCE(collections.category, EXCLUDED.category)`,
+      [collection.address, collection.creator, collection.name, collection.category, collection.source, collection.discoveredBlock, collection.startBlock],
+    );
+  }
+
+  async setCollectionActive(address: string, active: boolean): Promise<void> {
+    await this.pool.query("UPDATE collections SET active = $2 WHERE address = lower($1)", [address, active]);
+  }
+
+  async getCollections(): Promise<CollectionRecord[]> {
+    const result = await this.pool.query(
+      `SELECT address, creator, name, category, source, active,
+              discovered_block AS "discoveredBlock", last_indexed_block AS "lastIndexedBlock"
+       FROM collections ORDER BY discovered_block, address`,
+    );
+    return result.rows as CollectionRecord[];
+  }
+
+  async setCollectionCursor(address: string, block: bigint): Promise<void> {
+    await this.pool.query(
+      `UPDATE collections SET last_indexed_block = $2
+       WHERE address = lower($1) AND (last_indexed_block IS NULL OR last_indexed_block < $2)`,
+      [address, block.toString()],
+    );
+  }
+
+  async recordCollectionTransfer(transfer: CollectionTransferRecord): Promise<void> {
+    await this.ensureCollection({
+      address: transfer.collection, creator: null, name: null, category: null,
+      source: "config", discoveredBlock: transfer.blockNumber, startBlock: transfer.blockNumber,
+    });
+    await this.pool.query(
+      `INSERT INTO collection_transfers (collection, token_id, from_addr, to_addr, block_number, tx_hash, log_index)
+       VALUES (lower($1),$2,$3,$4,$5,$6,$7) ON CONFLICT (tx_hash, log_index) DO NOTHING`,
+      [transfer.collection, transfer.tokenId, transfer.from, transfer.to, transfer.blockNumber, transfer.txHash, transfer.logIndex],
+    );
+    // Owner moves only forward in chain order, so replays/backfills of older
+    // transfers cannot overwrite a newer secondary-sale owner.
+    await this.pool.query(
+      `INSERT INTO collection_tokens (collection, token_id, owner, updated_block, updated_log_index, tx_hash)
+       VALUES (lower($1),$2,$3,$4,$5,$6)
+       ON CONFLICT (collection, token_id) DO UPDATE SET owner = EXCLUDED.owner,
+         updated_block = EXCLUDED.updated_block, updated_log_index = EXCLUDED.updated_log_index, tx_hash = EXCLUDED.tx_hash
+       WHERE (collection_tokens.updated_block, collection_tokens.updated_log_index)
+           < (EXCLUDED.updated_block, EXCLUDED.updated_log_index)`,
+      [transfer.collection, transfer.tokenId, transfer.to, transfer.blockNumber, transfer.logIndex, transfer.txHash],
+    );
+  }
+
+  async revertCollectionTransfer(txHash: string, logIndex: number): Promise<void> {
+    const removed = await this.pool.query<{ collection: string; token_id: string }>(
+      "DELETE FROM collection_transfers WHERE tx_hash = $1 AND log_index = $2 RETURNING collection, token_id",
+      [txHash, logIndex],
+    );
+    const row = removed.rows[0];
+    if (!row) return;
+    const latest = await this.pool.query<{ to_addr: string; block_number: string; log_index: number; tx_hash: string }>(
+      `SELECT to_addr, block_number, log_index, tx_hash FROM collection_transfers
+       WHERE collection = $1 AND token_id = $2 ORDER BY block_number DESC, log_index DESC LIMIT 1`,
+      [row.collection, row.token_id],
+    );
+    if (latest.rows[0]) {
+      await this.pool.query(
+        `INSERT INTO collection_tokens (collection, token_id, owner, updated_block, updated_log_index, tx_hash)
+         VALUES ($1,$2,$3,$4,$5,$6)
+         ON CONFLICT (collection, token_id) DO UPDATE SET owner = EXCLUDED.owner,
+           updated_block = EXCLUDED.updated_block, updated_log_index = EXCLUDED.updated_log_index, tx_hash = EXCLUDED.tx_hash`,
+        [row.collection, row.token_id, latest.rows[0].to_addr, latest.rows[0].block_number, latest.rows[0].log_index, latest.rows[0].tx_hash],
+      );
+    } else {
+      await this.pool.query("DELETE FROM collection_tokens WHERE collection = $1 AND token_id = $2", [row.collection, row.token_id]);
+    }
+  }
+
+  async getCollectionToken(collection: string, tokenId: string): Promise<CollectionToken | null> {
+    const result = await this.pool.query(
+      `SELECT collection, token_id AS "tokenId", owner, updated_block AS "updatedBlock",
+              updated_log_index AS "updatedLogIndex", tx_hash AS "txHash"
+       FROM collection_tokens WHERE collection = lower($1) AND token_id = $2`,
+      [collection, tokenId],
+    );
+    return (result.rows[0] as CollectionToken | undefined) ?? null;
+  }
+
+  async getCollectionTokens(collection: string): Promise<CollectionToken[]> {
+    const result = await this.pool.query(
+      `SELECT collection, token_id AS "tokenId", owner, updated_block AS "updatedBlock",
+              updated_log_index AS "updatedLogIndex", tx_hash AS "txHash"
+       FROM collection_tokens WHERE collection = lower($1) ORDER BY token_id`,
+      [collection],
+    );
+    return result.rows as CollectionToken[];
+  }
+
 }
 
 export class InMemoryRepository implements Repository {
@@ -271,6 +376,9 @@ export class InMemoryRepository implements Repository {
   marketOffers = new Map<string, MarketOfferRecord>();
   marketSales: MarketSaleRecord[] = [];
   contractEvents: ContractEventRecord[] = [];
+  collections = new Map<string, CollectionRecord>();
+  collectionTransfers: CollectionTransferRecord[] = [];
+  collectionTokens = new Map<string, CollectionToken>();
   cursor: bigint | null = null;
 
   async migrate(): Promise<void> {}
@@ -426,4 +534,104 @@ export class InMemoryRepository implements Repository {
       .slice(0, 100);
   }
 
+
+  async ensureCollection(collection: EnsureCollectionRecord): Promise<void> {
+    const address = collection.address.toLowerCase();
+    const existing = this.collections.get(address);
+    if (existing) {
+      existing.creator = existing.creator ?? collection.creator;
+      existing.name = existing.name ?? collection.name;
+      existing.category = existing.category ?? collection.category;
+      return;
+    }
+    this.collections.set(address, {
+      address,
+      creator: collection.creator,
+      name: collection.name,
+      category: collection.category,
+      source: collection.source,
+      active: true,
+      discoveredBlock: collection.discoveredBlock,
+      lastIndexedBlock: (BigInt(collection.startBlock) - 1n).toString(),
+    });
+  }
+
+  async setCollectionActive(address: string, active: boolean): Promise<void> {
+    const existing = this.collections.get(address.toLowerCase());
+    if (existing) existing.active = active;
+  }
+
+  async getCollections(): Promise<CollectionRecord[]> {
+    return [...this.collections.values()].sort(
+      (a, b) => Number(BigInt(a.discoveredBlock) - BigInt(b.discoveredBlock)) || a.address.localeCompare(b.address),
+    );
+  }
+
+  async setCollectionCursor(address: string, block: bigint): Promise<void> {
+    const existing = this.collections.get(address.toLowerCase());
+    if (!existing) return;
+    if (existing.lastIndexedBlock === null || BigInt(existing.lastIndexedBlock) < block) {
+      existing.lastIndexedBlock = block.toString();
+    }
+  }
+
+  async recordCollectionTransfer(transfer: CollectionTransferRecord): Promise<void> {
+    const collection = transfer.collection.toLowerCase();
+    await this.ensureCollection({
+      address: collection, creator: null, name: null, category: null,
+      source: "config", discoveredBlock: transfer.blockNumber, startBlock: transfer.blockNumber,
+    });
+    if (!this.collectionTransfers.some((t) => t.txHash === transfer.txHash && t.logIndex === transfer.logIndex)) {
+      this.collectionTransfers.push({ ...transfer, collection });
+    }
+    const key = `${collection}:${transfer.tokenId}`;
+    const existing = this.collectionTokens.get(key);
+    const newer =
+      !existing ||
+      BigInt(transfer.blockNumber) > BigInt(existing.updatedBlock) ||
+      (BigInt(transfer.blockNumber) === BigInt(existing.updatedBlock) && transfer.logIndex > existing.updatedLogIndex);
+    if (newer) {
+      this.collectionTokens.set(key, {
+        collection,
+        tokenId: transfer.tokenId,
+        owner: transfer.to,
+        updatedBlock: transfer.blockNumber,
+        updatedLogIndex: transfer.logIndex,
+        txHash: transfer.txHash,
+      });
+    }
+  }
+
+  async revertCollectionTransfer(txHash: string, logIndex: number): Promise<void> {
+    const index = this.collectionTransfers.findIndex((t) => t.txHash === txHash && t.logIndex === logIndex);
+    if (index === -1) return;
+    const [removed] = this.collectionTransfers.splice(index, 1);
+    const key = `${removed.collection}:${removed.tokenId}`;
+    const remaining = this.collectionTransfers
+      .filter((t) => t.collection === removed.collection && t.tokenId === removed.tokenId)
+      .sort((a, b) => Number(BigInt(b.blockNumber) - BigInt(a.blockNumber)) || b.logIndex - a.logIndex);
+    if (remaining[0]) {
+      this.collectionTokens.set(key, {
+        collection: removed.collection,
+        tokenId: removed.tokenId,
+        owner: remaining[0].to,
+        updatedBlock: remaining[0].blockNumber,
+        updatedLogIndex: remaining[0].logIndex,
+        txHash: remaining[0].txHash,
+      });
+    } else {
+      this.collectionTokens.delete(key);
+    }
+  }
+
+  async getCollectionToken(collection: string, tokenId: string): Promise<CollectionToken | null> {
+    return this.collectionTokens.get(`${collection.toLowerCase()}:${tokenId}`) ?? null;
+  }
+
+  async getCollectionTokens(collection: string): Promise<CollectionToken[]> {
+    const lower = collection.toLowerCase();
+    return [...this.collectionTokens.values()]
+      .filter((t) => t.collection === lower)
+      .sort((a, b) => (BigInt(a.tokenId) > BigInt(b.tokenId) ? 1 : -1));
+  }
 }

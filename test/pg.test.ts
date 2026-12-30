@@ -12,11 +12,11 @@ describe.skipIf(!databaseUrl)("PgRepository", () => {
     pool = new Pool({ connectionString: databaseUrl });
     repo = new PgRepository(pool);
     await repo.migrate();
-    await pool.query("TRUNCATE ranges, pieces, transfers, sales, sync_state, market_listings, market_offers, market_sales, contract_events RESTART IDENTITY");
+    await pool.query("TRUNCATE ranges, pieces, transfers, sales, sync_state, market_listings, market_offers, market_sales, contract_events, collection_tokens, collection_transfers, collections RESTART IDENTITY");
   });
 
   afterAll(async () => {
-    await pool?.query("TRUNCATE ranges, pieces, transfers, sales, sync_state, market_listings, market_offers, market_sales, contract_events RESTART IDENTITY");
+    await pool?.query("TRUNCATE ranges, pieces, transfers, sales, sync_state, market_listings, market_offers, market_sales, contract_events, collection_tokens, collection_transfers, collections RESTART IDENTITY");
     await pool?.end();
   });
 
@@ -86,5 +86,38 @@ describe.skipIf(!databaseUrl)("PgRepository", () => {
     expect(sales[0].collection).toBe("0xcollection");
     expect(sales[0].seller).toBe("0xseller");
     expect(sales[0].tokenId).toBe("7");
+  });
+
+  it("persists collections, per-collection cursors and secondary-sale owners", async () => {
+    const collection = "0x00000000000000000000000000000000000000aa";
+    await repo.ensureCollection({
+      address: collection, creator: "0xartist", name: "Sovereigns", category: "art",
+      source: "registry", discoveredBlock: "20", startBlock: "10",
+    });
+    await repo.recordCollectionTransfer({
+      collection, tokenId: "1", from: "0x0000000000000000000000000000000000000000", to: "0xalice",
+      blockNumber: "21", txHash: "0xmint1", logIndex: 0,
+    });
+    await repo.recordCollectionTransfer({
+      collection, tokenId: "1", from: "0xalice", to: "0xbob",
+      blockNumber: "25", txHash: "0xsale1", logIndex: 1,
+    });
+    // Older replay cannot overwrite the secondary-sale owner; duplicates dedupe.
+    await repo.recordCollectionTransfer({
+      collection, tokenId: "1", from: "0x0000000000000000000000000000000000000000", to: "0xalice",
+      blockNumber: "21", txHash: "0xmint1", logIndex: 0,
+    });
+    await repo.setCollectionCursor(collection, 30n);
+    await repo.setCollectionCursor(collection, 29n); // cursor only advances
+
+    const collections = await repo.getCollections();
+    expect(collections).toHaveLength(1);
+    expect(collections[0]).toMatchObject({ name: "Sovereigns", source: "registry", lastIndexedBlock: "30" });
+    expect((await repo.getCollectionToken(collection, "1"))?.owner).toBe("0xbob");
+    expect(await repo.getCollectionTokens(collection)).toHaveLength(1);
+
+    // Reorg removal of the sale reverts owner to the minter.
+    await repo.revertCollectionTransfer("0xsale1", 1);
+    expect((await repo.getCollectionToken(collection, "1"))?.owner).toBe("0xalice");
   });
 });
