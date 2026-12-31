@@ -14,6 +14,7 @@ import type {
   MarketOfferStatus,
   MarketSaleRecord,
   MintRecord,
+  PageOptions,
   Piece,
   RangeRecord,
   Repository,
@@ -21,11 +22,49 @@ import type {
   TransferRecord,
 } from "./types.js";
 
+/** Validated LIMIT/OFFSET clause; page values are checked integers, never raw input. */
+function pageClause(page?: PageOptions, defaultLimit?: number): string {
+  const limit = page?.limit ?? defaultLimit;
+  const offset = page?.offset ?? 0;
+  for (const [name, value] of [["limit", limit], ["offset", offset]] as const) {
+    if (value !== undefined && (!Number.isSafeInteger(value) || value < 0 || (name === "limit" && value === 0))) {
+      throw new Error(`Invalid page ${name}: expected a positive integer`);
+    }
+  }
+  return `${limit === undefined ? "" : ` LIMIT ${limit}`}${offset > 0 ? ` OFFSET ${offset}` : ""}`;
+}
+
+function slicePage<T>(rows: T[], page?: PageOptions, defaultLimit?: number): T[] {
+  const limit = page?.limit ?? defaultLimit;
+  const offset = page?.offset ?? 0;
+  return limit === undefined ? rows.slice(offset) : rows.slice(offset, offset + limit);
+}
+
+/** True when the stored (blockNumber, logIndex) marker is strictly after the incoming event. */
+function isAfter(existing: { blockNumber: string; logIndex?: number }, blockNumber: string, logIndex?: number): boolean {
+  const block = BigInt(existing.blockNumber);
+  const incoming = BigInt(blockNumber);
+  return block > incoming || (block === incoming && (existing.logIndex ?? -1) > (logIndex ?? -1));
+}
+
 export class PgRepository implements Repository {
   constructor(private readonly pool: Pool) {}
 
   async migrate(): Promise<void> {
-    await this.pool.query(INIT_SQL);
+    // Serialize concurrent startups: CREATE TABLE IF NOT EXISTS can still
+    // race on catalog inserts when two instances migrate at once.
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("SELECT pg_advisory_xact_lock(hashtext('pluco-indexer-migrate'))");
+      await client.query(INIT_SQL);
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
   }
 
   async getCursor(): Promise<bigint | null> {
@@ -46,7 +85,7 @@ export class PgRepository implements Repository {
     await this.pool.query(
       `INSERT INTO ranges (range_id, voucher_hash, creator, buyer, range_start, range_end, price, expires_at, block_number, tx_hash)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
-       ON CONFLICT (range_id) DO NOTHING`,
+       ON CONFLICT DO NOTHING`,
       [
         range.rangeId,
         range.voucherHash,
@@ -72,24 +111,52 @@ export class PgRepository implements Repository {
        VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (tx_hash, log_index) DO NOTHING`,
       [transfer.tokenId, transfer.from, transfer.to, transfer.blockNumber, transfer.txHash, transfer.logIndex],
     );
+    // Owner only moves forward in chain order: replaying an older transfer
+    // (crash before cursor save, backfill) must not undo a newer owner.
     await this.pool.query(
-      `INSERT INTO pieces (token_id, owner)
-       VALUES ($1,$2)
-       ON CONFLICT (token_id) DO UPDATE SET owner = EXCLUDED.owner`,
-      [transfer.tokenId, transfer.to],
+      `INSERT INTO pieces (token_id, owner, updated_block, updated_log_index)
+       VALUES ($1,$2,$3,$4)
+       ON CONFLICT (token_id) DO UPDATE SET owner = EXCLUDED.owner,
+         updated_block = EXCLUDED.updated_block, updated_log_index = EXCLUDED.updated_log_index
+       WHERE pieces.updated_block IS NULL
+          OR pieces.updated_block < EXCLUDED.updated_block
+          OR (pieces.updated_block = EXCLUDED.updated_block
+              AND COALESCE(pieces.updated_log_index, -1) < EXCLUDED.updated_log_index)`,
+      [transfer.tokenId, transfer.to, transfer.blockNumber, transfer.logIndex],
     );
   }
 
   async recordMint(mint: MintRecord): Promise<void> {
+    // Ranges are non-overlapping token-id intervals (PlucoStorefront.reserve
+    // reverts on overlap), so the containing range is the exact attribution;
+    // the creator's latest range would misattribute earlier-range mints.
     const range = await this.pool.query<{ range_id: string }>(
-      "SELECT range_id FROM ranges WHERE lower(creator) = lower($1) ORDER BY range_id DESC LIMIT 1",
-      [mint.creator],
+      `SELECT range_id FROM ranges
+       WHERE lower(creator) = lower($1) AND range_start <= $2::numeric AND range_end >= $2::numeric
+       ORDER BY range_id DESC LIMIT 1`,
+      [mint.creator, mint.tokenId],
     );
     await this.pool.query(
-      `INSERT INTO pieces (token_id, creator, owner, range_id, minted_block, mint_tx)
-       VALUES ($1,$2,$3,$4,$5,$6)
-       ON CONFLICT (token_id) DO UPDATE SET creator = EXCLUDED.creator, owner = EXCLUDED.owner,
-         minted_block = EXCLUDED.minted_block, mint_tx = EXCLUDED.mint_tx`,
+      `INSERT INTO pieces (token_id, creator, owner, range_id, minted_block, mint_tx, updated_block, updated_log_index)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+       ON CONFLICT (token_id) DO UPDATE SET creator = EXCLUDED.creator,
+         range_id = COALESCE(EXCLUDED.range_id, pieces.range_id),
+         minted_block = EXCLUDED.minted_block, mint_tx = EXCLUDED.mint_tx,
+         owner = CASE WHEN pieces.updated_block IS NULL
+                        OR pieces.updated_block < EXCLUDED.updated_block
+                        OR (pieces.updated_block = EXCLUDED.updated_block
+                            AND COALESCE(pieces.updated_log_index, -1) <= EXCLUDED.updated_log_index)
+                      THEN EXCLUDED.owner ELSE pieces.owner END,
+         updated_block = CASE WHEN pieces.updated_block IS NULL
+                        OR pieces.updated_block < EXCLUDED.updated_block
+                        OR (pieces.updated_block = EXCLUDED.updated_block
+                            AND COALESCE(pieces.updated_log_index, -1) <= EXCLUDED.updated_log_index)
+                      THEN EXCLUDED.updated_block ELSE pieces.updated_block END,
+         updated_log_index = CASE WHEN pieces.updated_block IS NULL
+                        OR pieces.updated_block < EXCLUDED.updated_block
+                        OR (pieces.updated_block = EXCLUDED.updated_block
+                            AND COALESCE(pieces.updated_log_index, -1) <= EXCLUDED.updated_log_index)
+                      THEN EXCLUDED.updated_log_index ELSE pieces.updated_log_index END`,
       [
         mint.tokenId,
         mint.creator,
@@ -97,6 +164,8 @@ export class PgRepository implements Repository {
         range.rows[0]?.range_id ?? null,
         mint.blockNumber,
         mint.txHash,
+        mint.blockNumber,
+        mint.logIndex,
       ],
     );
   }
@@ -118,6 +187,15 @@ export class PgRepository implements Repository {
         sale.logIndex,
       ],
     );
+    // VoucherRedeemed carries the exact rangeId; fill it (and creator) on the
+    // piece when the range row is indexed, so the pieces FK cannot fail when
+    // indexing started after the reservation.
+    await this.pool.query(
+      `UPDATE pieces SET range_id = COALESCE(pieces.range_id, (SELECT range_id FROM ranges WHERE range_id = $2)),
+         creator = COALESCE(pieces.creator, $3)
+       WHERE token_id = $1`,
+      [sale.tokenId, sale.rangeId, sale.creator],
+    );
   }
 
   async getPiece(tokenId: string): Promise<Piece | null> {
@@ -128,75 +206,143 @@ export class PgRepository implements Repository {
     return (result.rows[0] as Piece | undefined) ?? null;
   }
 
-  async getSalesByCreator(creator: string): Promise<SaleRecord[]> {
+  async getSalesByCreator(creator: string, page?: PageOptions): Promise<SaleRecord[]> {
     const result = await this.pool.query(
-      "SELECT voucher_hash AS \"voucherHash\", range_id AS \"rangeId\", token_id AS \"tokenId\", buyer, creator, price, fee, block_number AS \"blockNumber\", tx_hash AS \"txHash\", log_index AS \"logIndex\" FROM sales WHERE lower(creator) = lower($1) ORDER BY block_number DESC",
+      `SELECT voucher_hash AS "voucherHash", range_id AS "rangeId", token_id AS "tokenId", buyer, creator, price, fee, block_number AS "blockNumber", tx_hash AS "txHash", log_index AS "logIndex" FROM sales WHERE lower(creator) = lower($1) ORDER BY block_number DESC, log_index DESC${pageClause(page)}`,
       [creator],
     );
     return result.rows as SaleRecord[];
   }
 
-  async getListings(): Promise<Listing[]> {
+  async getListings(page?: PageOptions & { excludeInvalidated?: boolean }): Promise<Listing[]> {
     const result = await this.pool.query(
-      "SELECT range_id AS \"rangeId\", voucher_hash AS \"voucherHash\", creator, buyer, range_start AS \"rangeStart\", range_end AS \"rangeEnd\", price, expires_at AS \"expiresAt\", invalidated FROM ranges ORDER BY range_id DESC",
+      `SELECT range_id AS "rangeId", voucher_hash AS "voucherHash", creator, buyer, range_start AS "rangeStart", range_end AS "rangeEnd", price, expires_at AS "expiresAt", invalidated FROM ranges${page?.excludeInvalidated ? " WHERE NOT invalidated" : ""} ORDER BY range_id DESC${pageClause(page)}`,
     );
     return result.rows as Listing[];
   }
   async upsertMarketListing(listing: MarketListingRecord): Promise<void> {
+    // Chain-order tuple guard (block, logIndex): a replayed Listed from the
+    // same block as a later Delisted must not resurrect the listing, while a
+    // Listed arriving after its Delisted placeholder still fills the fields
+    // the placeholder lacks without reactivating it.
     await this.pool.query(
-      `INSERT INTO market_listings (listing_id, collection, token_id, seller, price, payment_token, active, block_number, tx_hash)
-       VALUES ($1,$2,$3,$4,$5,$6,TRUE,$7,$8)
-       ON CONFLICT (listing_id) DO UPDATE SET collection = EXCLUDED.collection, token_id = EXCLUDED.token_id,
-         seller = EXCLUDED.seller, price = EXCLUDED.price, payment_token = EXCLUDED.payment_token,
-         active = TRUE, block_number = EXCLUDED.block_number, tx_hash = EXCLUDED.tx_hash
-       WHERE market_listings.block_number <= EXCLUDED.block_number`,
-      [listing.listingId, listing.collection, listing.tokenId, listing.seller, listing.price, listing.paymentToken, listing.blockNumber, listing.txHash],
+      `INSERT INTO market_listings (listing_id, collection, token_id, seller, price, payment_token, active, block_number, tx_hash, log_index)
+       VALUES ($1,$2,$3,$4,$5,$6,TRUE,$7,$8,$9)
+       ON CONFLICT (listing_id) DO UPDATE SET
+         collection = COALESCE(market_listings.collection, EXCLUDED.collection),
+         token_id = COALESCE(market_listings.token_id, EXCLUDED.token_id),
+         seller = COALESCE(market_listings.seller, EXCLUDED.seller),
+         price = CASE WHEN (market_listings.block_number < EXCLUDED.block_number
+                         OR (market_listings.block_number = EXCLUDED.block_number
+                             AND COALESCE(market_listings.log_index, -1) <= COALESCE(EXCLUDED.log_index, -1)))
+                      THEN EXCLUDED.price ELSE market_listings.price END,
+         payment_token = CASE WHEN (market_listings.block_number < EXCLUDED.block_number
+                         OR (market_listings.block_number = EXCLUDED.block_number
+                             AND COALESCE(market_listings.log_index, -1) <= COALESCE(EXCLUDED.log_index, -1)))
+                      THEN EXCLUDED.payment_token ELSE market_listings.payment_token END,
+         active = CASE WHEN (market_listings.block_number < EXCLUDED.block_number
+                         OR (market_listings.block_number = EXCLUDED.block_number
+                             AND COALESCE(market_listings.log_index, -1) <= COALESCE(EXCLUDED.log_index, -1)))
+                      THEN TRUE ELSE market_listings.active END,
+         block_number = GREATEST(market_listings.block_number, EXCLUDED.block_number),
+         tx_hash = CASE WHEN (market_listings.block_number < EXCLUDED.block_number
+                         OR (market_listings.block_number = EXCLUDED.block_number
+                             AND COALESCE(market_listings.log_index, -1) <= COALESCE(EXCLUDED.log_index, -1)))
+                      THEN EXCLUDED.tx_hash ELSE market_listings.tx_hash END,
+         log_index = CASE WHEN (market_listings.block_number < EXCLUDED.block_number
+                         OR (market_listings.block_number = EXCLUDED.block_number
+                             AND COALESCE(market_listings.log_index, -1) <= COALESCE(EXCLUDED.log_index, -1)))
+                      THEN EXCLUDED.log_index ELSE market_listings.log_index END`,
+      [listing.listingId, listing.collection, listing.tokenId, listing.seller, listing.price, listing.paymentToken, listing.blockNumber, listing.txHash, listing.logIndex ?? null],
+    );
+    // Backfill sale rows recorded before this listing was known.
+    await this.pool.query(
+      `UPDATE market_sales SET collection = COALESCE(collection, $2), token_id = COALESCE(token_id, $3),
+         seller = COALESCE(seller, $4)
+       WHERE listing_id = $1 AND (collection IS NULL OR token_id IS NULL OR seller IS NULL)`,
+      [listing.listingId, listing.collection, listing.tokenId, listing.seller],
     );
   }
 
-  async updateMarketListingPrice(listingId: string, price: string, paymentToken: string, blockNumber: string, txHash: string): Promise<void> {
+  async updateMarketListingPrice(listingId: string, price: string, paymentToken: string, blockNumber: string, txHash: string, logIndex?: number): Promise<void> {
     await this.pool.query(
-      `INSERT INTO market_listings (listing_id, price, payment_token, active, block_number, tx_hash)
-       VALUES ($1,$2,$3,TRUE,$4,$5)
+      `INSERT INTO market_listings (listing_id, price, payment_token, active, block_number, tx_hash, log_index)
+       VALUES ($1,$2,$3,TRUE,$4,$5,$6)
        ON CONFLICT (listing_id) DO UPDATE SET price = EXCLUDED.price, payment_token = EXCLUDED.payment_token,
-         block_number = EXCLUDED.block_number, tx_hash = EXCLUDED.tx_hash
-       WHERE market_listings.block_number <= EXCLUDED.block_number`,
-      [listingId, price, paymentToken, blockNumber, txHash],
+         block_number = EXCLUDED.block_number, tx_hash = EXCLUDED.tx_hash, log_index = EXCLUDED.log_index
+       WHERE market_listings.block_number < EXCLUDED.block_number
+          OR (market_listings.block_number = EXCLUDED.block_number
+              AND COALESCE(market_listings.log_index, -1) <= COALESCE(EXCLUDED.log_index, -1))`,
+      [listingId, price, paymentToken, blockNumber, txHash, logIndex ?? null],
     );
   }
 
-  async closeMarketListing(listingId: string, blockNumber: string, txHash: string): Promise<void> {
+  async closeMarketListing(listingId: string, blockNumber: string, txHash: string, logIndex?: number): Promise<void> {
     await this.pool.query(
-      `INSERT INTO market_listings (listing_id, active, block_number, tx_hash)
-       VALUES ($1,FALSE,$2,$3)
+      `INSERT INTO market_listings (listing_id, active, block_number, tx_hash, log_index)
+       VALUES ($1,FALSE,$2,$3,$4)
        ON CONFLICT (listing_id) DO UPDATE SET active = FALSE,
-         block_number = EXCLUDED.block_number, tx_hash = EXCLUDED.tx_hash
-       WHERE market_listings.block_number <= EXCLUDED.block_number`,
-      [listingId, blockNumber, txHash],
+         block_number = EXCLUDED.block_number, tx_hash = EXCLUDED.tx_hash, log_index = EXCLUDED.log_index
+       WHERE market_listings.block_number < EXCLUDED.block_number
+          OR (market_listings.block_number = EXCLUDED.block_number
+              AND COALESCE(market_listings.log_index, -1) <= COALESCE(EXCLUDED.log_index, -1))`,
+      [listingId, blockNumber, txHash, logIndex ?? null],
     );
   }
 
   async upsertMarketOffer(offer: MarketOfferRecord): Promise<void> {
     await this.pool.query(
-      `INSERT INTO market_offers (offer_id, collection, token_id, bidder, amount, payment_token, expires_at, status, block_number, tx_hash)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,'active',$8,$9)
-       ON CONFLICT (offer_id) DO UPDATE SET collection = EXCLUDED.collection, token_id = EXCLUDED.token_id,
-         bidder = EXCLUDED.bidder, amount = EXCLUDED.amount, payment_token = EXCLUDED.payment_token,
-         expires_at = EXCLUDED.expires_at, status = 'active',
-         block_number = EXCLUDED.block_number, tx_hash = EXCLUDED.tx_hash
-       WHERE market_offers.block_number <= EXCLUDED.block_number`,
-      [offer.offerId, offer.collection, offer.tokenId, offer.bidder, offer.amount, offer.paymentToken, offer.expiresAt, offer.blockNumber, offer.txHash],
+      `INSERT INTO market_offers (offer_id, collection, token_id, bidder, amount, payment_token, expires_at, status, block_number, tx_hash, log_index)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,'active',$8,$9,$10)
+       ON CONFLICT (offer_id) DO UPDATE SET
+         collection = COALESCE(market_offers.collection, EXCLUDED.collection),
+         token_id = COALESCE(market_offers.token_id, EXCLUDED.token_id),
+         bidder = COALESCE(market_offers.bidder, EXCLUDED.bidder),
+         amount = CASE WHEN (market_offers.block_number < EXCLUDED.block_number
+                         OR (market_offers.block_number = EXCLUDED.block_number
+                             AND COALESCE(market_offers.log_index, -1) <= COALESCE(EXCLUDED.log_index, -1)))
+                      THEN EXCLUDED.amount ELSE market_offers.amount END,
+         payment_token = CASE WHEN (market_offers.block_number < EXCLUDED.block_number
+                         OR (market_offers.block_number = EXCLUDED.block_number
+                             AND COALESCE(market_offers.log_index, -1) <= COALESCE(EXCLUDED.log_index, -1)))
+                      THEN EXCLUDED.payment_token ELSE market_offers.payment_token END,
+         expires_at = CASE WHEN (market_offers.block_number < EXCLUDED.block_number
+                         OR (market_offers.block_number = EXCLUDED.block_number
+                             AND COALESCE(market_offers.log_index, -1) <= COALESCE(EXCLUDED.log_index, -1)))
+                      THEN EXCLUDED.expires_at ELSE market_offers.expires_at END,
+         status = CASE WHEN (market_offers.block_number < EXCLUDED.block_number
+                         OR (market_offers.block_number = EXCLUDED.block_number
+                             AND COALESCE(market_offers.log_index, -1) <= COALESCE(EXCLUDED.log_index, -1)))
+                      THEN 'active' ELSE market_offers.status END,
+         block_number = GREATEST(market_offers.block_number, EXCLUDED.block_number),
+         tx_hash = CASE WHEN (market_offers.block_number < EXCLUDED.block_number
+                         OR (market_offers.block_number = EXCLUDED.block_number
+                             AND COALESCE(market_offers.log_index, -1) <= COALESCE(EXCLUDED.log_index, -1)))
+                      THEN EXCLUDED.tx_hash ELSE market_offers.tx_hash END,
+         log_index = CASE WHEN (market_offers.block_number < EXCLUDED.block_number
+                         OR (market_offers.block_number = EXCLUDED.block_number
+                             AND COALESCE(market_offers.log_index, -1) <= COALESCE(EXCLUDED.log_index, -1)))
+                      THEN EXCLUDED.log_index ELSE market_offers.log_index END`,
+      [offer.offerId, offer.collection, offer.tokenId, offer.bidder, offer.amount, offer.paymentToken, offer.expiresAt, offer.blockNumber, offer.txHash, offer.logIndex ?? null],
+    );
+    await this.pool.query(
+      `UPDATE market_sales SET collection = COALESCE(collection, $2), token_id = COALESCE(token_id, $3),
+         buyer = COALESCE(buyer, $4)
+       WHERE offer_id = $1 AND (collection IS NULL OR token_id IS NULL OR buyer IS NULL)`,
+      [offer.offerId, offer.collection, offer.tokenId, offer.bidder],
     );
   }
 
-  async closeMarketOffer(offerId: string, status: Exclude<MarketOfferStatus, "active">, blockNumber: string, txHash: string): Promise<void> {
+  async closeMarketOffer(offerId: string, status: Exclude<MarketOfferStatus, "active">, blockNumber: string, txHash: string, logIndex?: number): Promise<void> {
     await this.pool.query(
-      `INSERT INTO market_offers (offer_id, status, block_number, tx_hash)
-       VALUES ($1,$2,$3,$4)
+      `INSERT INTO market_offers (offer_id, status, block_number, tx_hash, log_index)
+       VALUES ($1,$2,$3,$4,$5)
        ON CONFLICT (offer_id) DO UPDATE SET status = EXCLUDED.status,
-         block_number = EXCLUDED.block_number, tx_hash = EXCLUDED.tx_hash
-       WHERE market_offers.block_number <= EXCLUDED.block_number`,
-      [offerId, status, blockNumber, txHash],
+         block_number = EXCLUDED.block_number, tx_hash = EXCLUDED.tx_hash, log_index = EXCLUDED.log_index
+       WHERE market_offers.block_number < EXCLUDED.block_number
+          OR (market_offers.block_number = EXCLUDED.block_number
+              AND COALESCE(market_offers.log_index, -1) <= COALESCE(EXCLUDED.log_index, -1))`,
+      [offerId, status, blockNumber, txHash, logIndex ?? null],
     );
   }
 
@@ -237,31 +383,31 @@ export class PgRepository implements Repository {
     );
   }
 
-  async getMarketListings(): Promise<MarketListingRecord[]> {
+  async getMarketListings(page?: PageOptions): Promise<MarketListingRecord[]> {
     const result = await this.pool.query(
       `SELECT listing_id AS "listingId", collection, token_id AS "tokenId", seller, price,
-              payment_token AS "paymentToken", active, block_number AS "blockNumber", tx_hash AS "txHash"
-       FROM market_listings WHERE active ORDER BY listing_id DESC`,
+              payment_token AS "paymentToken", active, block_number AS "blockNumber", tx_hash AS "txHash", log_index AS "logIndex"
+       FROM market_listings WHERE active ORDER BY listing_id DESC${pageClause(page)}`,
     );
     return result.rows as MarketListingRecord[];
   }
 
-  async getMarketOffers(): Promise<MarketOfferRecord[]> {
+  async getMarketOffers(page?: PageOptions): Promise<MarketOfferRecord[]> {
     const result = await this.pool.query(
       `SELECT offer_id AS "offerId", collection, token_id AS "tokenId", bidder, amount,
               payment_token AS "paymentToken", expires_at AS "expiresAt", status,
-              block_number AS "blockNumber", tx_hash AS "txHash"
-       FROM market_offers WHERE status = 'active' ORDER BY offer_id DESC`,
+              block_number AS "blockNumber", tx_hash AS "txHash", log_index AS "logIndex"
+       FROM market_offers WHERE status = 'active' ORDER BY offer_id DESC${pageClause(page)}`,
     );
     return result.rows as MarketOfferRecord[];
   }
 
-  async getMarketSales(): Promise<MarketSaleRecord[]> {
+  async getMarketSales(page?: PageOptions): Promise<MarketSaleRecord[]> {
     const result = await this.pool.query(
       `SELECT kind, listing_id AS "listingId", offer_id AS "offerId", collection, token_id AS "tokenId",
               seller, buyer, price, royalty, fee, payment_token AS "paymentToken",
               block_number AS "blockNumber", tx_hash AS "txHash", log_index AS "logIndex"
-       FROM market_sales ORDER BY block_number DESC, log_index DESC LIMIT 100`,
+       FROM market_sales ORDER BY block_number DESC, log_index DESC${pageClause(page, 100)}`,
     );
     return result.rows as MarketSaleRecord[];
   }
@@ -271,10 +417,13 @@ export class PgRepository implements Repository {
       `INSERT INTO collections (address, creator, name, category, source, active, discovered_block, last_indexed_block)
        VALUES (lower($1),$2,$3,$4,$5,TRUE,$6,$7::numeric - 1)
        ON CONFLICT (address) DO UPDATE SET
-         creator = COALESCE(collections.creator, EXCLUDED.creator),
+         creator = CASE WHEN $8 AND EXCLUDED.creator IS NOT NULL THEN EXCLUDED.creator
+                        ELSE COALESCE(collections.creator, EXCLUDED.creator) END,
          name = COALESCE(collections.name, EXCLUDED.name),
-         category = COALESCE(collections.category, EXCLUDED.category)`,
-      [collection.address, collection.creator, collection.name, collection.category, collection.source, collection.discoveredBlock, collection.startBlock],
+         category = COALESCE(collections.category, EXCLUDED.category),
+         source = CASE WHEN collections.source = 'config' AND EXCLUDED.source <> 'config'
+                       THEN EXCLUDED.source ELSE collections.source END`,
+      [collection.address, collection.creator, collection.name, collection.category, collection.source, collection.discoveredBlock, collection.startBlock, collection.updateCreator === true],
     );
   }
 
@@ -282,11 +431,11 @@ export class PgRepository implements Repository {
     await this.pool.query("UPDATE collections SET active = $2 WHERE address = lower($1)", [address, active]);
   }
 
-  async getCollections(): Promise<CollectionRecord[]> {
+  async getCollections(page?: PageOptions): Promise<CollectionRecord[]> {
     const result = await this.pool.query(
       `SELECT address, creator, name, category, source, standard, active,
               discovered_block AS "discoveredBlock", last_indexed_block AS "lastIndexedBlock"
-       FROM collections ORDER BY discovered_block, address`,
+       FROM collections ORDER BY discovered_block, address${pageClause(page)}`,
     );
     return result.rows as CollectionRecord[];
   }
@@ -361,11 +510,11 @@ export class PgRepository implements Repository {
     return (result.rows[0] as CollectionToken | undefined) ?? null;
   }
 
-  async getCollectionTokens(collection: string): Promise<CollectionToken[]> {
+  async getCollectionTokens(collection: string, page?: PageOptions): Promise<CollectionToken[]> {
     const result = await this.pool.query(
       `SELECT collection, token_id AS "tokenId", owner, updated_block AS "updatedBlock",
               updated_log_index AS "updatedLogIndex", tx_hash AS "txHash"
-       FROM collection_tokens WHERE collection = lower($1) ORDER BY token_id`,
+       FROM collection_tokens WHERE collection = lower($1) ORDER BY token_id${pageClause(page)}`,
       [collection],
     );
     return result.rows as CollectionToken[];
@@ -501,13 +650,13 @@ export class PgRepository implements Repository {
     return (result.rows[0] as Collection1155Balance | undefined) ?? null;
   }
 
-  async getCollection1155Balances(collection: string, tokenId?: string): Promise<Collection1155Balance[]> {
+  async getCollection1155Balances(collection: string, tokenId?: string, page?: PageOptions): Promise<Collection1155Balance[]> {
     const result = await this.pool.query(
       `SELECT collection, token_id AS "tokenId", owner, balance, updated_block AS "updatedBlock",
               updated_log_index AS "updatedLogIndex", updated_batch_index AS "updatedBatchIndex", tx_hash AS "txHash"
        FROM collection_1155_balances
        WHERE collection = lower($1) AND balance <> 0 ${tokenId === undefined ? "" : "AND token_id = $2"}
-       ORDER BY token_id, owner`,
+       ORDER BY token_id, owner${pageClause(page)}`,
       tokenId === undefined ? [collection] : [collection, tokenId],
     );
     return result.rows as Collection1155Balance[];
@@ -530,6 +679,7 @@ export class InMemoryRepository implements Repository {
   collection1155Transfers: Collection1155TransferRecord[] = [];
   collection1155Balances = new Map<string, Collection1155Balance>();
   cursor: bigint | null = null;
+  private pieceMarkers = new Map<string, { block: bigint; logIndex: number }>();
 
   async migrate(): Promise<void> {}
 
@@ -553,8 +703,11 @@ export class InMemoryRepository implements Repository {
 
   async recordTransfer(transfer: TransferRecord): Promise<void> {
     const exists = this.transfers.some((t) => t.txHash === transfer.txHash && t.logIndex === transfer.logIndex);
-    if (exists) return;
-    this.transfers.push(transfer);
+    if (!exists) this.transfers.push(transfer);
+    const marker = this.pieceMarkers.get(transfer.tokenId);
+    const block = BigInt(transfer.blockNumber);
+    if (marker && (marker.block > block || (marker.block === block && marker.logIndex >= transfer.logIndex))) return;
+    this.pieceMarkers.set(transfer.tokenId, { block, logIndex: transfer.logIndex });
     const piece = this.pieces.get(transfer.tokenId);
     if (piece) piece.owner = transfer.to;
     else this.pieces.set(transfer.tokenId, { tokenId: transfer.tokenId, creator: null, owner: transfer.to, tokenUri: null, rangeId: null, mintedBlock: null, mintTx: null });
@@ -562,10 +715,11 @@ export class InMemoryRepository implements Repository {
 
   async recordMint(mint: MintRecord): Promise<void> {
     const lowerCreator = mint.creator.toLowerCase();
-    let latest: (RangeRecord & { invalidated: boolean }) | undefined;
+    const tokenId = BigInt(mint.tokenId);
+    let containing: (RangeRecord & { invalidated: boolean }) | undefined;
     for (const range of this.ranges.values()) {
       if (range.creator.toLowerCase() !== lowerCreator) continue;
-      if (!latest || BigInt(range.rangeId) > BigInt(latest.rangeId)) latest = range;
+      if (BigInt(range.rangeStart) <= tokenId && tokenId <= BigInt(range.rangeEnd)) containing = range;
     }
     const piece = this.pieces.get(mint.tokenId) ?? {
       tokenId: mint.tokenId,
@@ -577,28 +731,46 @@ export class InMemoryRepository implements Repository {
       mintTx: null,
     };
     piece.creator = mint.creator;
-    piece.owner = mint.buyer;
-    piece.rangeId = latest?.rangeId ?? null;
+    piece.rangeId = containing?.rangeId ?? piece.rangeId;
     piece.mintedBlock = mint.blockNumber;
     piece.mintTx = mint.txHash;
+    const marker = this.pieceMarkers.get(mint.tokenId);
+    const block = BigInt(mint.blockNumber);
+    if (!marker || marker.block < block || (marker.block === block && marker.logIndex <= mint.logIndex)) {
+      piece.owner = mint.buyer;
+      this.pieceMarkers.set(mint.tokenId, { block, logIndex: mint.logIndex });
+    }
     this.pieces.set(mint.tokenId, piece);
   }
 
   async recordSale(sale: SaleRecord): Promise<void> {
     const exists = this.sales.some((s) => s.txHash === sale.txHash && s.logIndex === sale.logIndex);
     if (!exists) this.sales.push(sale);
+    const piece = this.pieces.get(sale.tokenId);
+    if (piece) {
+      if (piece.rangeId === null && this.ranges.has(sale.rangeId)) piece.rangeId = sale.rangeId;
+      piece.creator = piece.creator ?? sale.creator;
+    }
   }
 
   async getPiece(tokenId: string): Promise<Piece | null> {
     return this.pieces.get(tokenId) ?? null;
   }
 
-  async getSalesByCreator(creator: string): Promise<SaleRecord[]> {
-    return this.sales.filter((s) => s.creator.toLowerCase() === creator.toLowerCase());
+  async getSalesByCreator(creator: string, page?: PageOptions): Promise<SaleRecord[]> {
+    return slicePage(
+      this.sales
+        .filter((s) => s.creator.toLowerCase() === creator.toLowerCase())
+        .sort((a, b) => Number(BigInt(b.blockNumber) - BigInt(a.blockNumber)) || b.logIndex - a.logIndex),
+      page,
+    );
   }
 
-  async getListings(): Promise<Listing[]> {
-    return [...this.ranges.values()].map((r) => ({
+  async getListings(page?: PageOptions & { excludeInvalidated?: boolean }): Promise<Listing[]> {
+    return slicePage([...this.ranges.values()]
+      .filter((r) => !page?.excludeInvalidated || !r.invalidated)
+      .sort((a, b) => (BigInt(b.rangeId) > BigInt(a.rangeId) ? 1 : -1))
+      .map((r) => ({
       rangeId: r.rangeId,
       voucherHash: r.voucherHash,
       creator: r.creator,
@@ -608,39 +780,67 @@ export class InMemoryRepository implements Repository {
       price: r.price,
       expiresAt: r.expiresAt,
       invalidated: r.invalidated,
-    }));
+    })), page);
   }
   async upsertMarketListing(listing: MarketListingRecord): Promise<void> {
     const existing = this.marketListings.get(listing.listingId);
-    if (existing && BigInt(existing.blockNumber) > BigInt(listing.blockNumber)) return;
-    this.marketListings.set(listing.listingId, { ...listing, active: true });
+    if (!existing) {
+      this.marketListings.set(listing.listingId, { ...listing, active: true });
+    } else {
+      existing.collection = existing.collection ?? listing.collection;
+      existing.tokenId = existing.tokenId ?? listing.tokenId;
+      existing.seller = existing.seller ?? listing.seller;
+      if (!isAfter(existing, listing.blockNumber, listing.logIndex)) {
+        Object.assign(existing, { price: listing.price, paymentToken: listing.paymentToken, active: true, blockNumber: listing.blockNumber, txHash: listing.txHash, logIndex: listing.logIndex });
+      }
+    }
+    for (const sale of this.marketSales) {
+      if (sale.listingId !== listing.listingId) continue;
+      sale.collection = sale.collection ?? listing.collection;
+      sale.tokenId = sale.tokenId ?? listing.tokenId;
+      sale.seller = sale.seller ?? listing.seller;
+    }
   }
 
-  async updateMarketListingPrice(listingId: string, price: string, paymentToken: string, blockNumber: string, txHash: string): Promise<void> {
+  async updateMarketListingPrice(listingId: string, price: string, paymentToken: string, blockNumber: string, txHash: string, logIndex?: number): Promise<void> {
     const existing = this.marketListings.get(listingId);
-    if (existing && BigInt(existing.blockNumber) > BigInt(blockNumber)) return;
-    if (existing) Object.assign(existing, { price, paymentToken, blockNumber, txHash });
-    else this.marketListings.set(listingId, { listingId, collection: null, tokenId: null, seller: null, price, paymentToken, active: true, blockNumber, txHash });
+    if (existing && isAfter(existing, blockNumber, logIndex)) return;
+    if (existing) Object.assign(existing, { price, paymentToken, blockNumber, txHash, logIndex });
+    else this.marketListings.set(listingId, { listingId, collection: null, tokenId: null, seller: null, price, paymentToken, active: true, blockNumber, txHash, logIndex });
   }
 
-  async closeMarketListing(listingId: string, blockNumber: string, txHash: string): Promise<void> {
+  async closeMarketListing(listingId: string, blockNumber: string, txHash: string, logIndex?: number): Promise<void> {
     const existing = this.marketListings.get(listingId);
-    if (existing && BigInt(existing.blockNumber) > BigInt(blockNumber)) return;
-    if (existing) Object.assign(existing, { active: false, blockNumber, txHash });
-    else this.marketListings.set(listingId, { listingId, collection: null, tokenId: null, seller: null, price: null, paymentToken: null, active: false, blockNumber, txHash });
+    if (existing && isAfter(existing, blockNumber, logIndex)) return;
+    if (existing) Object.assign(existing, { active: false, blockNumber, txHash, logIndex });
+    else this.marketListings.set(listingId, { listingId, collection: null, tokenId: null, seller: null, price: null, paymentToken: null, active: false, blockNumber, txHash, logIndex });
   }
 
   async upsertMarketOffer(offer: MarketOfferRecord): Promise<void> {
     const existing = this.marketOffers.get(offer.offerId);
-    if (existing && BigInt(existing.blockNumber) > BigInt(offer.blockNumber)) return;
-    this.marketOffers.set(offer.offerId, { ...offer, status: "active" });
+    if (!existing) {
+      this.marketOffers.set(offer.offerId, { ...offer, status: "active" });
+    } else {
+      existing.collection = existing.collection ?? offer.collection;
+      existing.tokenId = existing.tokenId ?? offer.tokenId;
+      existing.bidder = existing.bidder ?? offer.bidder;
+      if (!isAfter(existing, offer.blockNumber, offer.logIndex)) {
+        Object.assign(existing, { amount: offer.amount, paymentToken: offer.paymentToken, expiresAt: offer.expiresAt, status: "active" as const, blockNumber: offer.blockNumber, txHash: offer.txHash, logIndex: offer.logIndex });
+      }
+    }
+    for (const sale of this.marketSales) {
+      if (sale.offerId !== offer.offerId) continue;
+      sale.collection = sale.collection ?? offer.collection;
+      sale.tokenId = sale.tokenId ?? offer.tokenId;
+      sale.buyer = sale.buyer ?? offer.bidder;
+    }
   }
 
-  async closeMarketOffer(offerId: string, status: Exclude<MarketOfferStatus, "active">, blockNumber: string, txHash: string): Promise<void> {
+  async closeMarketOffer(offerId: string, status: Exclude<MarketOfferStatus, "active">, blockNumber: string, txHash: string, logIndex?: number): Promise<void> {
     const existing = this.marketOffers.get(offerId);
-    if (existing && BigInt(existing.blockNumber) > BigInt(blockNumber)) return;
-    if (existing) Object.assign(existing, { status, blockNumber, txHash });
-    else this.marketOffers.set(offerId, { offerId, collection: null, tokenId: null, bidder: null, amount: null, paymentToken: null, expiresAt: null, status, blockNumber, txHash });
+    if (existing && isAfter(existing, blockNumber, logIndex)) return;
+    if (existing) Object.assign(existing, { status, blockNumber, txHash, logIndex });
+    else this.marketOffers.set(offerId, { offerId, collection: null, tokenId: null, bidder: null, amount: null, paymentToken: null, expiresAt: null, status, blockNumber, txHash, logIndex });
   }
 
   async recordMarketSale(sale: MarketSaleRecord): Promise<void> {
@@ -666,19 +866,19 @@ export class InMemoryRepository implements Repository {
     this.contractEvents.push(event);
   }
 
-  async getMarketListings(): Promise<MarketListingRecord[]> {
-    return [...this.marketListings.values()]
+  async getMarketListings(page?: PageOptions): Promise<MarketListingRecord[]> {
+    return slicePage([...this.marketListings.values()]
       .filter((l) => l.active)
-      .sort((a, b) => (BigInt(b.listingId) > BigInt(a.listingId) ? 1 : -1));
+      .sort((a, b) => (BigInt(b.listingId) > BigInt(a.listingId) ? 1 : -1)), page);
   }
 
-  async getMarketOffers(): Promise<MarketOfferRecord[]> {
-    return [...this.marketOffers.values()]
+  async getMarketOffers(page?: PageOptions): Promise<MarketOfferRecord[]> {
+    return slicePage([...this.marketOffers.values()]
       .filter((o) => o.status === "active")
-      .sort((a, b) => (BigInt(b.offerId) > BigInt(a.offerId) ? 1 : -1));
+      .sort((a, b) => (BigInt(b.offerId) > BigInt(a.offerId) ? 1 : -1)), page);
   }
 
-  async getMarketSales(): Promise<MarketSaleRecord[]> {
+  async getMarketSales(page?: PageOptions): Promise<MarketSaleRecord[]> {
     return [...this.marketSales]
       .sort((a, b) => Number(BigInt(b.blockNumber) - BigInt(a.blockNumber)) || b.logIndex - a.logIndex)
       .slice(0, 100);
@@ -689,9 +889,10 @@ export class InMemoryRepository implements Repository {
     const address = collection.address.toLowerCase();
     const existing = this.collections.get(address);
     if (existing) {
-      existing.creator = existing.creator ?? collection.creator;
+      existing.creator = collection.updateCreator && collection.creator ? collection.creator : existing.creator ?? collection.creator;
       existing.name = existing.name ?? collection.name;
       existing.category = existing.category ?? collection.category;
+      if (existing.source === "config" && collection.source !== "config") existing.source = collection.source;
       return;
     }
     this.collections.set(address, {
@@ -712,10 +913,10 @@ export class InMemoryRepository implements Repository {
     if (existing) existing.active = active;
   }
 
-  async getCollections(): Promise<CollectionRecord[]> {
-    return [...this.collections.values()].sort(
+  async getCollections(page?: PageOptions): Promise<CollectionRecord[]> {
+    return slicePage([...this.collections.values()].sort(
       (a, b) => Number(BigInt(a.discoveredBlock) - BigInt(b.discoveredBlock)) || a.address.localeCompare(b.address),
-    );
+    ), page);
   }
 
   async setCollectionCursor(address: string, block: bigint): Promise<void> {
@@ -781,7 +982,7 @@ export class InMemoryRepository implements Repository {
     return this.collectionTokens.get(`${collection.toLowerCase()}:${tokenId}`) ?? null;
   }
 
-  async getCollectionTokens(collection: string): Promise<CollectionToken[]> {
+  async getCollectionTokens(collection: string, page?: PageOptions): Promise<CollectionToken[]> {
     const lower = collection.toLowerCase();
     return [...this.collectionTokens.values()]
       .filter((t) => t.collection === lower)
@@ -878,7 +1079,7 @@ export class InMemoryRepository implements Repository {
     return this.collection1155Balances.get(`${collection.toLowerCase()}:${tokenId}:${owner.toLowerCase()}`) ?? null;
   }
 
-  async getCollection1155Balances(collection: string, tokenId?: string): Promise<Collection1155Balance[]> {
+  async getCollection1155Balances(collection: string, tokenId?: string, page?: PageOptions): Promise<Collection1155Balance[]> {
     const lower = collection.toLowerCase();
     return [...this.collection1155Balances.values()]
       .filter((b) => b.collection === lower && b.balance !== "0" && (tokenId === undefined || b.tokenId === tokenId))

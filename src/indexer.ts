@@ -136,12 +136,61 @@ export const TRANSFER_BATCH = parseAbiItem(
   "event TransferBatch(address indexed operator, address indexed from, address indexed to, uint256[] ids, uint256[] values)",
 );
 
+// ---------------------------------------------------------- PlucoCollection
+export const CONTRACT_URI_UPDATED = parseAbiItem("event ContractURIUpdated(string uri)");
+export const SALE_TOGGLED = parseAbiItem("event SaleToggled(bool open)");
+export const PROVENANCE_COMMITTED = parseAbiItem("event ProvenanceCommitted(string provenanceHash)");
+export const ART_MINTED = parseAbiItem("event ArtMinted(address indexed to, uint256 indexed tokenId, string uri)");
+export const FEE_ACCRUED = parseAbiItem("event FeeAccrued(address indexed treasury, uint256 amount)");
+export const PROCEEDS_WITHDRAWN = parseAbiItem("event ProceedsWithdrawn(address indexed recipient, uint256 amount)");
+export const URI_UPDATED = parseAbiItem("event URI(string value, uint256 indexed id)");
+
 /**
- * Transfer logs watched on every discovered collection contract: ERC-721
- * Transfer plus ERC-1155 TransferSingle/TransferBatch, so both standards
- * are indexed under the same discovery sources and per-collection cursors.
+ * Logs watched on every discovered collection contract: ERC-721 Transfer,
+ * ERC-1155 TransferSingle/TransferBatch/URI, and the PlucoCollection
+ * admin/mint events (recorded verbatim in contract_events with source
+ * "collection"), so both standards and collection lifecycle are indexed
+ * under the same discovery sources and per-collection cursors. This is
+ * every event PlucoCollection can emit, plus the ERC-1155 set.
  */
-export const COLLECTION_EVENTS = [TRANSFER, TRANSFER_SINGLE, TRANSFER_BATCH] as const;
+export const COLLECTION_EVENTS = [
+  TRANSFER,
+  TRANSFER_SINGLE,
+  TRANSFER_BATCH,
+  URI_UPDATED,
+  CONTRACT_URI_UPDATED,
+  SALE_TOGGLED,
+  PROVENANCE_COMMITTED,
+  ART_MINTED,
+  FEE_ACCRUED,
+  PROCEEDS_WITHDRAWN,
+  STOREFRONT_WITHDRAWN,
+  TREASURY_SET,
+  FEE_SET,
+  APPROVAL,
+  APPROVAL_FOR_ALL,
+  OWNERSHIP_TRANSFERRED,
+  METADATA_UPDATE,
+  BATCH_METADATA_UPDATE,
+] as const;
+
+// ------------------------------------------------- PlucoCreatorAttestation
+export const CREATOR_CLAIMED = parseAbiItem(
+  "event CreatorClaimed(bytes32 indexed claimId, address indexed collection, uint256 indexed tokenId, address creator, bytes32 statementHash, bytes32 contentHash, uint64 validUntil, uint256 nonce, string evidenceURI)",
+);
+export const CREATOR_CLAIM_REVOKED = parseAbiItem("event CreatorClaimRevoked(bytes32 indexed claimId, address indexed creator)");
+export const CREATOR_CLAIM_SUPERSEDED = parseAbiItem("event CreatorClaimSuperseded(bytes32 indexed previousClaimId, bytes32 indexed newClaimId)");
+export const CREATOR_CLAIM_REPORTED = parseAbiItem(
+  "event CreatorClaimReported(bytes32 indexed claimId, address indexed reporter, bytes32 reasonHash, string evidenceURI, uint64 reportedAt)",
+);
+
+export const ATTESTATION_EVENTS = [
+  CREATOR_CLAIMED,
+  CREATOR_CLAIM_REVOKED,
+  CREATOR_CLAIM_SUPERSEDED,
+  CREATOR_CLAIM_REPORTED,
+  EIP712_DOMAIN_CHANGED,
+] as const;
 
 export interface IndexerConfig {
   rpcUrl: string;
@@ -153,6 +202,8 @@ export interface IndexerConfig {
   registryAddress?: `0x${string}`;
   /** PlucoFactory address; CollectionCreated discovers collections to watch. */
   factoryAddress?: `0x${string}`;
+  /** PlucoCreatorAttestation address; claim events are recorded in contract_events. */
+  attestationAddress?: `0x${string}`;
   /** Extra collection contracts (ERC-721 or ERC-1155) to watch, beyond discovered ones. */
   collectionAddresses?: `0x${string}`[];
   startBlock: bigint;
@@ -166,29 +217,56 @@ export interface IndexerConfig {
 }
 
 export function createPublicBaseClient(rpcUrl: string) {
-  return createPublicClient({ chain: base, transport: http(rpcUrl) });
+  // Own retry/backoff lives in getLogsResilient; disable viem's so a
+  // rate-limited RPC is not retried twice per attempt, and bound each
+  // request so a hung RPC cannot stall the poll loop forever.
+  return createPublicClient({ chain: base, transport: http(rpcUrl, { timeout: 30_000, retryCount: 0 }) });
 }
 
 export type IndexerClient = ReturnType<typeof createPublicBaseClient>;
 
+const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
+
 function assertConfig(config: IndexerConfig): void {
-  if (!isAddress(config.storefrontAddress, { strict: false })) {
-    throw new Error("Invalid storefrontAddress: expected a 20-byte hex address");
+  let rpc: URL;
+  try {
+    rpc = new URL(config.rpcUrl);
+  } catch {
+    throw new Error("Invalid rpcUrl: expected an http(s) URL");
   }
-  if (config.marketplaceAddress !== undefined && !isAddress(config.marketplaceAddress, { strict: false })) {
-    throw new Error("Invalid marketplaceAddress: expected a 20-byte hex address");
+  if (rpc.protocol !== "http:" && rpc.protocol !== "https:") {
+    throw new Error("Invalid rpcUrl: expected an http(s) URL");
   }
-  for (const [name, value] of [
+  const named: Array<[string, string | undefined]> = [
+    ["storefrontAddress", config.storefrontAddress],
+    ["marketplaceAddress", config.marketplaceAddress],
     ["registryAddress", config.registryAddress],
     ["factoryAddress", config.factoryAddress],
-  ] as const) {
-    if (value !== undefined && !isAddress(value, { strict: false })) {
+    ["attestationAddress", config.attestationAddress],
+  ];
+  const seen = new Map<string, string>();
+  for (const [name, value] of named) {
+    if (value === undefined) continue;
+    if (!isAddress(value, { strict: false })) {
       throw new Error(`Invalid ${name}: expected a 20-byte hex address`);
     }
+    if (value.toLowerCase() === ZERO_ADDRESS) {
+      throw new Error(`Invalid ${name}: the zero address is not a deployed contract`);
+    }
+    const previous = seen.get(value.toLowerCase());
+    if (previous) throw new Error(`Invalid ${name}: same address as ${previous}; each core contract needs its own address`);
+    seen.set(value.toLowerCase(), name);
   }
   for (const address of config.collectionAddresses ?? []) {
     if (!isAddress(address, { strict: false })) {
       throw new Error("Invalid collectionAddresses: expected 20-byte hex addresses");
+    }
+    if (address.toLowerCase() === ZERO_ADDRESS) {
+      throw new Error("Invalid collectionAddresses: the zero address is not a deployed contract");
+    }
+    const clash = seen.get(address.toLowerCase());
+    if (clash) {
+      throw new Error(`Invalid collectionAddresses: ${address} is already configured as ${clash} and is indexed as that contract, not as a collection`);
     }
   }
   if (config.confirmations !== undefined && (typeof config.confirmations !== "bigint" || config.confirmations < 0n)) {
@@ -201,6 +279,12 @@ function assertConfig(config: IndexerConfig): void {
   if (typeof config.chunkSize !== "bigint" || config.chunkSize <= 0n) {
     throw new Error("Invalid chunkSize: expected a positive bigint");
   }
+  if (config.maxRetries !== undefined && (!Number.isSafeInteger(config.maxRetries) || config.maxRetries < 0)) {
+    throw new Error("Invalid maxRetries: expected a non-negative integer");
+  }
+  if (config.retryDelayMs !== undefined && (!Number.isFinite(config.retryDelayMs) || config.retryDelayMs < 0)) {
+    throw new Error("Invalid retryDelayMs: expected a non-negative number");
+  }
 }
 
 interface GetLogsParams {
@@ -211,11 +295,21 @@ interface GetLogsParams {
 }
 
 function errorText(error: unknown): string {
-  if (error instanceof Error) {
-    const cause = (error as { cause?: unknown }).cause;
-    return `${error.message} ${cause instanceof Error ? cause.message : ""}`.toLowerCase();
+  const parts: string[] = [];
+  let current: unknown = error;
+  for (let depth = 0; depth < 5 && current !== null && current !== undefined; depth += 1) {
+    if (current instanceof Error) {
+      parts.push(current.message);
+      const tagged = current as { status?: unknown; code?: unknown; cause?: unknown };
+      if (tagged.status !== undefined) parts.push(String(tagged.status));
+      if (tagged.code !== undefined) parts.push(String(tagged.code));
+      current = tagged.cause;
+    } else {
+      parts.push(String(current));
+      break;
+    }
   }
-  return String(error).toLowerCase();
+  return parts.join(" ").toLowerCase();
 }
 
 const RANGE_ERROR = /block range|range too|too many (results|logs)|result limit|exceeds.*limit|maximum.*blocks|query returned more/;
@@ -245,6 +339,15 @@ async function getLogsResilient(
       const second = await getLogsResilient(client, { ...params, fromBlock: mid + 1n }, config);
       return [...first, ...second];
     }
+    // One dense block can still exceed the RPC result cap; split the event
+    // set so each call returns fewer logs instead of stalling forever.
+    const events = params.events as unknown as unknown[];
+    if (RANGE_ERROR.test(text) && Array.isArray(events) && events.length > 1) {
+      const mid = Math.floor(events.length / 2);
+      const first = await getLogsResilient(client, { ...params, events: events.slice(0, mid) as never }, config);
+      const second = await getLogsResilient(client, { ...params, events: events.slice(mid) as never }, config);
+      return [...first, ...second];
+    }
     const maxRetries = config.maxRetries ?? 5;
     if (RETRYABLE_ERROR.test(text) && attempt < maxRetries) {
       await sleep((config.retryDelayMs ?? 500) * 2 ** attempt);
@@ -254,25 +357,39 @@ async function getLogsResilient(
   }
 }
 
+function knownAddresses(config: IndexerConfig): Set<string> {
+  return new Set(
+    [config.storefrontAddress, config.marketplaceAddress, config.registryAddress, config.factoryAddress, config.attestationAddress]
+      .filter(Boolean)
+      .map((a) => (a as string).toLowerCase()),
+  );
+}
+
 function decodeLogs(
   logs: Array<Record<string, unknown>>,
-  source: "storefront" | "marketplace" | "registry" | "factory" | "collection",
+  source: "storefront" | "marketplace" | "registry" | "factory" | "collection" | "attestation",
   fallbackAddress: string,
   config: IndexerConfig,
 ): Array<Parameters<typeof applyLog>[1]> {
   const decoded: Array<Parameters<typeof applyLog>[1]> = [];
   for (const log of logs) {
     if (!log.eventName) continue;
+    // Pending/unmined logs carry null block/log identity; applying them at
+    // block 0 would corrupt state and dedupe keys, so skip until mined.
+    if (typeof log.blockNumber !== "bigint" || typeof log.logIndex !== "number" || !log.transactionHash) continue;
+    // A collection log without its emitting address cannot be attributed.
+    if (source === "collection" && !log.address) continue;
     decoded.push({
       eventName: log.eventName as string,
       args: (log.args ?? {}) as Record<string, unknown>,
-      blockNumber: (log.blockNumber as bigint | null) ?? null,
-      transactionHash: (log.transactionHash as string | null) ?? "",
-      logIndex: (log.logIndex as number | null) ?? null,
+      blockNumber: log.blockNumber,
+      transactionHash: log.transactionHash as string,
+      logIndex: log.logIndex,
       source,
       address: (log.address as string | undefined) ?? fallbackAddress,
       removed: log.removed === true,
       startBlock: config.startBlock,
+      knownAddresses: knownAddresses(config),
     });
   }
   return decoded;
@@ -297,11 +414,7 @@ async function pollCollections(
   config: IndexerConfig,
   head: bigint,
 ): Promise<void> {
-  const known = new Set(
-    [config.storefrontAddress, config.marketplaceAddress, config.registryAddress, config.factoryAddress]
-      .filter(Boolean)
-      .map((a) => (a as string).toLowerCase()),
-  );
+  const known = knownAddresses(config);
   for (const address of config.collectionAddresses ?? []) {
     if (known.has(address.toLowerCase())) continue;
     await repo.ensureCollection({
@@ -326,16 +439,21 @@ async function pollCollections(
     const group = pending.filter((c) => cursorOf(c) === minCursor);
     const from = minCursor + 1n;
     const to = from + config.chunkSize - 1n > head ? head : from + config.chunkSize - 1n;
-    const addresses = group.map((c) => c.address as `0x${string}`);
-    const logs = await getLogsResilient(
-      client,
-      { address: addresses.length === 1 ? addresses[0] : addresses, events: COLLECTION_EVENTS as never, fromBlock: from, toBlock: to },
-      config,
-    );
-    const decoded = decodeLogs(logs, "collection", addresses[0], config);
-    sortDecoded(decoded);
-    for (const log of decoded) await applyLog(repo, log);
-    for (const collection of group) await repo.setCollectionCursor(collection.address, to);
+    // Cap addresses per getLogs call: RPCs reject very large address arrays,
+    // and one oversized request must not stall every collection behind it.
+    for (let i = 0; i < group.length; i += 50) {
+      const batch = group.slice(i, i + 50);
+      const addresses = batch.map((c) => c.address as `0x${string}`);
+      const logs = await getLogsResilient(
+        client,
+        { address: addresses.length === 1 ? addresses[0] : addresses, events: COLLECTION_EVENTS as never, fromBlock: from, toBlock: to },
+        config,
+      );
+      const decoded = decodeLogs(logs, "collection", addresses[0], config);
+      sortDecoded(decoded);
+      for (const log of decoded) await applyLog(repo, log);
+      for (const collection of batch) await repo.setCollectionCursor(collection.address, to);
+    }
   }
 }
 
@@ -348,7 +466,9 @@ export async function pollOnce(
   assertConfig(config);
   const headRaw = latestBlock ?? (await client.getBlockNumber());
   const confirmations = config.confirmations ?? 0n;
-  const head = headRaw > confirmations ? headRaw - confirmations : 0n;
+  // Negative when no block has enough confirmations yet: index nothing
+  // rather than pretending genesis is confirmed.
+  const head = headRaw - confirmations;
   const cursor = await repo.getCursor();
   let from = cursor === null ? config.startBlock : cursor + 1n;
 
@@ -363,6 +483,9 @@ export async function pollOnce(
         : []),
       ...(config.factoryAddress
         ? [{ source: "factory" as const, address: config.factoryAddress, events: FACTORY_EVENTS }]
+        : []),
+      ...(config.attestationAddress
+        ? [{ source: "attestation" as const, address: config.attestationAddress, events: ATTESTATION_EVENTS }]
         : []),
     ];
 
@@ -393,5 +516,7 @@ export async function pollOnce(
   // under their own cursors; a failure here leaves their cursors untouched.
   await pollCollections(repo, client, config, head);
 
-  return confirmations > 0n ? head : headRaw;
+  // The block indexing targeted (head minus confirmations); may be behind
+  // the stored cursor or negative before enough confirmations exist.
+  return head;
 }

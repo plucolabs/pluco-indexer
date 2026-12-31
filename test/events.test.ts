@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { FACTORY_EVENTS, MARKETPLACE_EVENTS, REGISTRY_EVENTS, STOREFRONT_EVENTS } from "../src/indexer.js";
+import { ATTESTATION_EVENTS, COLLECTION_EVENTS, FACTORY_EVENTS, MARKETPLACE_EVENTS, REGISTRY_EVENTS, STOREFRONT_EVENTS, TRANSFER_BATCH, TRANSFER_SINGLE, URI_UPDATED } from "../src/indexer.js";
 
 /**
  * Event-signature drift guard against the unified pluco-core build. Runs
@@ -15,6 +15,8 @@ const storefrontArtifact = resolve(coreOut, "PlucoStorefront.sol/PlucoStorefront
 const marketplaceArtifact = resolve(coreOut, "PlucoMarketplace.sol/PlucoMarketplace.json");
 const registryArtifact = resolve(coreOut, "PlucoRegistry.sol/PlucoRegistry.json");
 const factoryArtifact = resolve(coreOut, "PlucoFactory.sol/PlucoFactory.json");
+const collectionArtifact = resolve(coreOut, "PlucoCollection.sol/PlucoCollection.json");
+const attestationArtifact = resolve(coreOut, "PlucoCreatorAttestation.sol/PlucoCreatorAttestation.json");
 const hasArtifacts = existsSync(storefrontArtifact) && existsSync(marketplaceArtifact);
 
 type AbiEvent = { type: string; name: string; inputs?: Array<{ name: string; type: string; indexed?: boolean }> };
@@ -43,6 +45,12 @@ describe("event alignment with pluco-core", () => {
     }
     expect(REGISTRY_EVENTS.map((e) => e.name)).toContain("CollectionRegistered");
     expect(FACTORY_EVENTS.map((e) => e.name)).toContain("CollectionCreated");
+    for (const name of ["ContractURIUpdated", "SaleToggled", "ProvenanceCommitted", "ArtMinted", "FeeAccrued", "ProceedsWithdrawn"]) {
+      expect(COLLECTION_EVENTS.map((e) => e.name)).toContain(name);
+    }
+    for (const name of ["CreatorClaimed", "CreatorClaimRevoked", "CreatorClaimSuperseded", "CreatorClaimReported"]) {
+      expect(ATTESTATION_EVENTS.map((e) => e.name)).toContain(name);
+    }
   });
 
   it.skipIf(!hasArtifacts)("matches every PlucoStorefront event signature in the core artifact", () => {
@@ -59,5 +67,16 @@ describe("event alignment with pluco-core", () => {
 
   it.skipIf(!hasArtifacts || !existsSync(factoryArtifact))("matches every PlucoFactory event signature in the core artifact", () => {
     expect(FACTORY_EVENTS.map((e) => signature(e as AbiEvent)).sort()).toEqual(artifactEvents(factoryArtifact));
+  });
+
+  it.skipIf(!hasArtifacts || !existsSync(collectionArtifact))("matches every PlucoCollection event signature plus the ERC-1155 set", () => {
+    const erc1155 = [TRANSFER_SINGLE, TRANSFER_BATCH, URI_UPDATED].map((e) => signature(e as AbiEvent));
+    expect(COLLECTION_EVENTS.map((e) => signature(e as AbiEvent)).sort()).toEqual(
+      [...artifactEvents(collectionArtifact), ...erc1155].sort(),
+    );
+  });
+
+  it.skipIf(!hasArtifacts || !existsSync(attestationArtifact))("matches every PlucoCreatorAttestation event signature in the core artifact", () => {
+    expect(ATTESTATION_EVENTS.map((e) => signature(e as AbiEvent)).sort()).toEqual(artifactEvents(attestationArtifact));
   });
 });

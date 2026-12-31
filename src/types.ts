@@ -66,6 +66,12 @@ export interface Listing {
   invalidated: boolean;
 }
 
+/** Optional pagination for list reads; omitted limit means every row (market sales default to 100). */
+export interface PageOptions {
+  limit?: number;
+  offset?: number;
+}
+
 export interface Repository {
   migrate(): Promise<void>;
   getCursor(): Promise<bigint | null>;
@@ -76,30 +82,30 @@ export interface Repository {
   recordMint(mint: MintRecord): Promise<void>;
   recordSale(sale: SaleRecord): Promise<void>;
   getPiece(tokenId: string): Promise<Piece | null>;
-  getSalesByCreator(creator: string): Promise<SaleRecord[]>;
-  getListings(): Promise<Listing[]>;
+  getSalesByCreator(creator: string, page?: PageOptions): Promise<SaleRecord[]>;
+  getListings(page?: PageOptions & { excludeInvalidated?: boolean }): Promise<Listing[]>;
   upsertMarketListing(listing: MarketListingRecord): Promise<void>;
-  updateMarketListingPrice(listingId: string, price: string, paymentToken: string, blockNumber: string, txHash: string): Promise<void>;
-  closeMarketListing(listingId: string, blockNumber: string, txHash: string): Promise<void>;
+  updateMarketListingPrice(listingId: string, price: string, paymentToken: string, blockNumber: string, txHash: string, logIndex?: number): Promise<void>;
+  closeMarketListing(listingId: string, blockNumber: string, txHash: string, logIndex?: number): Promise<void>;
   upsertMarketOffer(offer: MarketOfferRecord): Promise<void>;
-  closeMarketOffer(offerId: string, status: Exclude<MarketOfferStatus, "active">, blockNumber: string, txHash: string): Promise<void>;
+  closeMarketOffer(offerId: string, status: Exclude<MarketOfferStatus, "active">, blockNumber: string, txHash: string, logIndex?: number): Promise<void>;
   recordMarketSale(sale: MarketSaleRecord): Promise<void>;
   recordContractEvent(event: ContractEventRecord): Promise<void>;
   ensureCollection(collection: EnsureCollectionRecord): Promise<void>;
   setCollectionActive(address: string, active: boolean): Promise<void>;
-  getCollections(): Promise<CollectionRecord[]>;
+  getCollections(page?: PageOptions): Promise<CollectionRecord[]>;
   setCollectionCursor(address: string, block: bigint): Promise<void>;
   recordCollectionTransfer(transfer: CollectionTransferRecord): Promise<void>;
   revertCollectionTransfer(txHash: string, logIndex: number): Promise<void>;
   getCollectionToken(collection: string, tokenId: string): Promise<CollectionToken | null>;
-  getCollectionTokens(collection: string): Promise<CollectionToken[]>;
+  getCollectionTokens(collection: string, page?: PageOptions): Promise<CollectionToken[]>;
   recordCollection1155Transfer(transfer: Collection1155TransferRecord): Promise<void>;
   revertCollection1155Transfer(txHash: string, logIndex: number): Promise<void>;
   getCollection1155Balance(collection: string, tokenId: string, owner: string): Promise<Collection1155Balance | null>;
-  getCollection1155Balances(collection: string, tokenId?: string): Promise<Collection1155Balance[]>;
-  getMarketListings(): Promise<MarketListingRecord[]>;
-  getMarketOffers(): Promise<MarketOfferRecord[]>;
-  getMarketSales(): Promise<MarketSaleRecord[]>;
+  getCollection1155Balances(collection: string, tokenId?: string, page?: PageOptions): Promise<Collection1155Balance[]>;
+  getMarketListings(page?: PageOptions): Promise<MarketListingRecord[]>;
+  getMarketOffers(page?: PageOptions): Promise<MarketOfferRecord[]>;
+  getMarketSales(page?: PageOptions): Promise<MarketSaleRecord[]>;
 }
 
 /** One row of `market_listings`: a PlucoMarketplace Listed event, kept current by PriceUpdated/Delisted/Sold. */
@@ -113,6 +119,8 @@ export interface MarketListingRecord {
   active: boolean;
   blockNumber: string;
   txHash: string;
+  /** Log index of the last applied listing event; with blockNumber it orders same-block updates. */
+  logIndex?: number;
 }
 
 export type MarketOfferStatus = "active" | "cancelled" | "expired" | "accepted";
@@ -129,6 +137,8 @@ export interface MarketOfferRecord {
   status: MarketOfferStatus;
   blockNumber: string;
   txHash: string;
+  /** Log index of the last applied offer event; with blockNumber it orders same-block updates. */
+  logIndex?: number;
 }
 
 /**
@@ -161,7 +171,7 @@ export interface MarketSaleRecord {
  * approvals, metadata updates) recorded verbatim with their source.
  */
 export interface ContractEventRecord {
-  source: "storefront" | "marketplace" | "registry" | "factory" | "collection";
+  source: "storefront" | "marketplace" | "registry" | "factory" | "collection" | "attestation";
   eventName: string;
   address: string | null;
   args: Record<string, string>;
@@ -182,6 +192,8 @@ export interface EnsureCollectionRecord {
   discoveredBlock: string;
   /** First block to scan for this collection's transfers (its cursor starts one below). */
   startBlock: string;
+  /** CollectionArtistChanged: overwrite the stored creator instead of first-writer-wins. */
+  updateCreator?: boolean;
 }
 
 export type CollectionStandard = "erc721" | "erc1155";

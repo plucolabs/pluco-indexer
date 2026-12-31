@@ -39,8 +39,12 @@ function batch(from: string, to: string, ids: bigint[], values: bigint[], block:
 }
 
 describe("ERC-1155 collection watching", () => {
-  it("watches TransferSingle and TransferBatch alongside ERC-721 Transfer", () => {
-    expect(COLLECTION_EVENTS.map((e) => e.name)).toEqual(["Transfer", "TransferSingle", "TransferBatch"]);
+  it("watches TransferSingle and TransferBatch alongside ERC-721 Transfer and collection admin events", () => {
+    const names = COLLECTION_EVENTS.map((e) => e.name);
+    expect(names.slice(0, 3)).toEqual(["Transfer", "TransferSingle", "TransferBatch"]);
+    for (const name of ["URI", "ContractURIUpdated", "SaleToggled", "ProvenanceCommitted", "ArtMinted", "FeeAccrued", "ProceedsWithdrawn", "Withdrawn", "TreasurySet", "FeeSet", "Approval", "ApprovalForAll", "OwnershipTransferred", "MetadataUpdate", "BatchMetadataUpdate"]) {
+      expect(names).toContain(name);
+    }
   });
 
   it("mints, transfers and burns update per-owner balances; zero address holds none", async () => {

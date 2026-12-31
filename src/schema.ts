@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS sales (
 );
 
 CREATE INDEX IF NOT EXISTS idx_sales_creator ON sales (creator);
+CREATE INDEX IF NOT EXISTS idx_sales_creator_lower ON sales (lower(creator), block_number DESC, log_index DESC);
 CREATE INDEX IF NOT EXISTS idx_transfers_token ON transfers (token_id);
 CREATE INDEX IF NOT EXISTS idx_pieces_owner ON pieces (owner);
 
@@ -191,4 +192,11 @@ CREATE TABLE IF NOT EXISTS collection_1155_balances (
 CREATE INDEX IF NOT EXISTS idx_collection_1155_transfers_token ON collection_1155_transfers (collection, token_id, block_number DESC, log_index DESC, batch_index DESC);
 CREATE INDEX IF NOT EXISTS idx_collection_1155_balances_owner ON collection_1155_balances (owner);
 CREATE INDEX IF NOT EXISTS idx_collection_1155_balances_holders ON collection_1155_balances (collection, token_id) WHERE balance <> 0;
+-- Chain-order markers so replays/backfills cannot move a piece owner or a
+-- market listing/offer backwards, including within one block. Added with
+-- ALTER so existing deployments migrate in place; NULL means pre-marker row.
+ALTER TABLE pieces ADD COLUMN IF NOT EXISTS updated_block NUMERIC;
+ALTER TABLE pieces ADD COLUMN IF NOT EXISTS updated_log_index INTEGER;
+ALTER TABLE market_listings ADD COLUMN IF NOT EXISTS log_index INTEGER;
+ALTER TABLE market_offers ADD COLUMN IF NOT EXISTS log_index INTEGER;
 `;

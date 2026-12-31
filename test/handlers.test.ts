@@ -219,7 +219,7 @@ describe("event handlers", () => {
     if (!address || typeof address === "string") throw new Error("no port");
     const baseUrl = `http://127.0.0.1:${address.port}`;
 
-    expect((await (await fetch(`${baseUrl}/health`)).json())).toEqual({ ok: true });
+    expect((await (await fetch(`${baseUrl}/health`)).json())).toEqual({ ok: true, lastIndexedBlock: null });
     expect((await fetch(`${baseUrl}/sales`)).status).toBe(400);
     expect(await (await fetch(`${baseUrl}/listings`)).json()).toEqual([]);
     expect((await fetch(`${baseUrl}/health`, { method: "POST" })).status).toBe(405);
@@ -341,7 +341,7 @@ describe("event handlers", () => {
     expect(sales[0].creator).toBe("0x0000000000000000000000000000000000000000");
   });
 
-  it("links a minted piece to the creator's latest range and tracks ownership transfers", async () => {
+  it("links a minted piece to its containing range and tracks ownership transfers", async () => {
     const repo = new InMemoryRepository();
     const creator = "0xCreator";
     for (const rangeId of ["1", "2"]) {
@@ -368,7 +368,20 @@ describe("event handlers", () => {
       txHash: "0xmint",
       logIndex: 0,
     });
-    expect((await repo.getPiece("7"))?.rangeId).toBe("2");
+    // Token 7 is in neither range (1-1, 2-2): attribution stays honestly null
+    // instead of guessing the creator's latest range.
+    expect((await repo.getPiece("7"))?.rangeId).toBeNull();
+    await repo.recordMint({
+      tokenId: "2",
+      buyer: "0xBuyer",
+      creator,
+      price: "100",
+      fee: "2",
+      blockNumber: "6",
+      txHash: "0xmint2",
+      logIndex: 1,
+    });
+    expect((await repo.getPiece("2"))?.rangeId).toBe("2");
 
     await repo.recordTransfer({
       tokenId: "7",

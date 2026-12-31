@@ -156,4 +156,58 @@ describe.skipIf(!databaseUrl)("PgRepository", () => {
     expect(await repo.getCollection1155Balances(collection)).toEqual([]);
     expect(await repo.getCollection1155Balance(collection, "1", alice)).toBeNull();
   });
+
+  it("guards piece owners, attributes ranges by containment and orders same-block market events", async () => {
+    const zero = "0x0000000000000000000000000000000000000000";
+    // Transfer creates the piece before Mint (ERC-721 mint order); the mint
+    // must still fill creator + containing range, and replays must not
+    // revert a later secondary-sale owner.
+    await repo.recordTransfer({ tokenId: "50", from: zero, to: "0xalice", blockNumber: "50", txHash: "0xpm", logIndex: 0 });
+    await repo.recordMint({ tokenId: "50", buyer: "0xalice", creator: "0xcreator", price: "1", fee: "0", blockNumber: "50", txHash: "0xpm", logIndex: 2 });
+    expect((await repo.getPiece("50"))?.creator).toBe("0xcreator");
+    await repo.recordTransfer({ tokenId: "50", from: "0xalice", to: "0xbob", blockNumber: "52", txHash: "0xps", logIndex: 0 });
+    await repo.recordTransfer({ tokenId: "50", from: zero, to: "0xalice", blockNumber: "50", txHash: "0xpm", logIndex: 0 });
+    await repo.recordMint({ tokenId: "50", buyer: "0xalice", creator: "0xcreator", price: "1", fee: "0", blockNumber: "50", txHash: "0xpm", logIndex: 2 });
+    expect((await repo.getPiece("50"))?.owner).toBe("0xbob");
+
+    // Same-block Listed replay cannot resurrect after Delisted.
+    await repo.upsertMarketListing({
+      listingId: "50", collection: "0xcollection", tokenId: "7", seller: "0xseller", price: "9",
+      paymentToken: zero, active: true, blockNumber: "60", txHash: "0xla", logIndex: 1,
+    });
+    await repo.closeMarketListing("50", "60", "0xld", 5);
+    await repo.upsertMarketListing({
+      listingId: "50", collection: "0xcollection", tokenId: "7", seller: "0xseller", price: "9",
+      paymentToken: zero, active: true, blockNumber: "60", txHash: "0xla", logIndex: 1,
+    });
+    expect((await repo.getMarketListings()).find((l) => l.listingId === "50")).toBeUndefined();
+
+    // Sale recorded before its listing is known gets enrichment backfilled.
+    await repo.recordMarketSale({
+      kind: "sold", listingId: "51", offerId: null, collection: null, tokenId: null, seller: null,
+      buyer: "0xbuyer", price: "9", royalty: "0", fee: "0", paymentToken: zero,
+      blockNumber: "61", txHash: "0xsold51", logIndex: 0,
+    });
+    await repo.upsertMarketListing({
+      listingId: "51", collection: "0xcollection", tokenId: "8", seller: "0xseller", price: "9",
+      paymentToken: zero, active: true, blockNumber: "59", txHash: "0xl51", logIndex: 0,
+    });
+    const sale = (await repo.getMarketSales()).find((s) => s.listingId === "51");
+    expect(sale).toMatchObject({ collection: "0xcollection", tokenId: "8", seller: "0xseller" });
+
+    // Pagination bounds list reads.
+    expect(await repo.getMarketSales({ limit: 1 })).toHaveLength(1);
+    expect(await repo.getCollections({ limit: 1, offset: 1 })).toHaveLength(1);
+
+    // Artist change overwrites creator; config source upgrades to registry.
+    const collection = "0x00000000000000000000000000000000000000cc";
+    await repo.ensureCollection({ address: collection, creator: null, name: null, category: null, source: "config", discoveredBlock: "70", startBlock: "70" });
+    await repo.ensureCollection({ address: collection, creator: "0xalice", name: "S", category: "art", source: "registry", discoveredBlock: "71", startBlock: "70" });
+    await repo.ensureCollection({ address: collection, creator: "0xbob", name: null, category: null, source: "registry", discoveredBlock: "72", startBlock: "70", updateCreator: true });
+    const row = (await repo.getCollections()).find((c) => c.address === collection);
+    expect(row).toMatchObject({ creator: "0xbob", source: "registry", name: "S" });
+
+    // Migration is idempotent under repeat calls.
+    await repo.migrate();
+  });
 });

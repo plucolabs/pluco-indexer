@@ -7,17 +7,29 @@ export interface ServiceConfig extends IndexerConfig {
   pollMs: number;
 }
 
-function parseBigIntEnv(env: Record<string, string | undefined>, name: string, fallback: string): bigint {
-  const raw = env[name] ?? fallback;
-  if (!/^\d+$/.test(raw.trim())) throw new Error(`${name} must be a non-negative integer, got ${JSON.stringify(raw)}`);
-  return BigInt(raw.trim());
+const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
+
+/** Empty/whitespace env values (common in compose files) mean "unset". */
+function envValue(env: Record<string, string | undefined>, name: string): string | undefined {
+  const raw = env[name]?.trim();
+  return raw ? raw : undefined;
 }
 
-function parsePositiveIntEnv(env: Record<string, string | undefined>, name: string, fallback: string, max?: number): number {
-  const raw = env[name] ?? fallback;
+function parseBigIntEnv(env: Record<string, string | undefined>, name: string, fallback: string, max?: bigint): bigint {
+  const raw = envValue(env, name) ?? fallback;
+  if (!/^\d+$/.test(raw)) throw new Error(`${name} must be a non-negative integer, got ${JSON.stringify(raw)}`);
+  const value = BigInt(raw);
+  if (max !== undefined && value > max) throw new Error(`${name} must be at most ${max}, got ${JSON.stringify(raw)}`);
+  return value;
+}
+
+function parsePositiveIntEnv(env: Record<string, string | undefined>, name: string, fallback: string, max: number): number {
+  const raw = envValue(env, name) ?? fallback;
+  // Digits only: Number() would silently accept "1e3", "0x10" and "5.0".
+  if (!/^\d+$/.test(raw)) throw new Error(`${name} must be a positive integer up to ${max}, got ${JSON.stringify(raw)}`);
   const value = Number(raw);
-  if (!Number.isSafeInteger(value) || value <= 0 || (max !== undefined && value > max)) {
-    throw new Error(`${name} must be a positive integer${max ? ` up to ${max}` : ""}, got ${JSON.stringify(raw)}`);
+  if (!Number.isSafeInteger(value) || value <= 0 || value > max) {
+    throw new Error(`${name} must be a positive integer up to ${max}, got ${JSON.stringify(raw)}`);
   }
   return value;
 }
@@ -27,46 +39,93 @@ function parseAddressEnv(
   name: string,
   required: boolean,
 ): `0x${string}` | undefined {
-  const raw = env[name]?.trim();
+  const raw = envValue(env, name);
   if (!raw) {
     if (required) throw new Error(`${name} is required`);
     return undefined;
   }
   if (!isAddress(raw, { strict: false })) throw new Error(`${name} must be a 20-byte hex address, got ${JSON.stringify(raw)}`);
+  if (raw.toLowerCase() === ZERO_ADDRESS) {
+    throw new Error(`${name} must not be the zero address; set it to the deployed contract address`);
+  }
   return raw as `0x${string}`;
 }
 
 /** Parse and validate service configuration from the environment. Throws naming the bad variable. */
 export function parseConfig(env: Record<string, string | undefined> = process.env): ServiceConfig {
-  const databaseUrl = env.DATABASE_URL?.trim();
+  const databaseUrl = envValue(env, "DATABASE_URL");
   if (!databaseUrl) throw new Error("DATABASE_URL is required");
+  if (!/^postgres(ql)?:\/\//.test(databaseUrl)) {
+    throw new Error("DATABASE_URL must be a postgres:// or postgresql:// connection string");
+  }
 
-  const chunkSize = parseBigIntEnv(env, "CHUNK_SIZE", "2000");
+  const rpcUrl = envValue(env, "BASE_RPC_URL") ?? "https://mainnet.base.org";
+  let rpc: URL;
+  try {
+    rpc = new URL(rpcUrl);
+  } catch {
+    throw new Error(`BASE_RPC_URL must be an http(s) URL, got ${JSON.stringify(rpcUrl)}`);
+  }
+  if (rpc.protocol !== "http:" && rpc.protocol !== "https:") {
+    throw new Error(`BASE_RPC_URL must be an http(s) URL, got ${JSON.stringify(rpcUrl)}`);
+  }
+
+  const chunkSize = parseBigIntEnv(env, "CHUNK_SIZE", "2000", 1_000_000n);
   if (chunkSize <= 0n) throw new Error("CHUNK_SIZE must be greater than zero");
 
-  const collectionAddresses = (env.COLLECTION_ADDRESSES ?? "")
-    .split(",")
-    .map((a) => a.trim())
-    .filter(Boolean)
-    .map((a) => {
-      if (!isAddress(a, { strict: false })) {
-        throw new Error(`COLLECTION_ADDRESSES must be comma-separated 20-byte hex addresses, got ${JSON.stringify(a)}`);
-      }
-      return a as `0x${string}`;
-    });
+  const storefrontAddress = parseAddressEnv(env, "STOREFRONT_ADDRESS", true) as `0x${string}`;
+  const marketplaceAddress = parseAddressEnv(env, "MARKETPLACE_ADDRESS", false);
+  const registryAddress = parseAddressEnv(env, "REGISTRY_ADDRESS", false);
+  const factoryAddress = parseAddressEnv(env, "FACTORY_ADDRESS", false);
+  const attestationAddress = parseAddressEnv(env, "ATTESTATION_ADDRESS", false);
+
+  const coreAddresses = new Map<string, string>();
+  for (const [name, value] of [
+    ["STOREFRONT_ADDRESS", storefrontAddress],
+    ["MARKETPLACE_ADDRESS", marketplaceAddress],
+    ["REGISTRY_ADDRESS", registryAddress],
+    ["FACTORY_ADDRESS", factoryAddress],
+    ["ATTESTATION_ADDRESS", attestationAddress],
+  ] as const) {
+    if (!value) continue;
+    const previous = coreAddresses.get(value.toLowerCase());
+    if (previous) throw new Error(`${name} must differ from ${previous}; each core contract has its own address`);
+    coreAddresses.set(value.toLowerCase(), name);
+  }
+
+  const seenCollections = new Set<string>();
+  const collectionAddresses: `0x${string}`[] = [];
+  for (const a of (envValue(env, "COLLECTION_ADDRESSES") ?? "").split(",").map((v) => v.trim()).filter(Boolean)) {
+    if (!isAddress(a, { strict: false })) {
+      throw new Error(`COLLECTION_ADDRESSES must be comma-separated 20-byte hex addresses, got ${JSON.stringify(a)}`);
+    }
+    if (a.toLowerCase() === ZERO_ADDRESS) {
+      throw new Error("COLLECTION_ADDRESSES must not contain the zero address");
+    }
+    const clash = coreAddresses.get(a.toLowerCase());
+    if (clash) {
+      throw new Error(`COLLECTION_ADDRESSES contains the ${clash} contract, which is indexed as that contract, not as a collection`);
+    }
+    if (seenCollections.has(a.toLowerCase())) continue;
+    seenCollections.add(a.toLowerCase());
+    collectionAddresses.push(a as `0x${string}`);
+  }
 
   return {
-    rpcUrl: env.BASE_RPC_URL?.trim() || "https://mainnet.base.org",
-    storefrontAddress: parseAddressEnv(env, "STOREFRONT_ADDRESS", true) as `0x${string}`,
-    marketplaceAddress: parseAddressEnv(env, "MARKETPLACE_ADDRESS", false),
-    registryAddress: parseAddressEnv(env, "REGISTRY_ADDRESS", false),
-    factoryAddress: parseAddressEnv(env, "FACTORY_ADDRESS", false),
+    rpcUrl,
+    storefrontAddress,
+    marketplaceAddress,
+    registryAddress,
+    factoryAddress,
+    attestationAddress,
     collectionAddresses,
-    confirmations: parseBigIntEnv(env, "CONFIRMATIONS", "0"),
+    confirmations: parseBigIntEnv(env, "CONFIRMATIONS", "0", 1_000_000n),
     startBlock: parseBigIntEnv(env, "START_BLOCK", "0"),
     chunkSize,
     databaseUrl,
     port: parsePositiveIntEnv(env, "PORT", "8787", 65535),
-    pollMs: parsePositiveIntEnv(env, "POLL_MS", "4000"),
+    // Cap below setTimeout's 2^31-1 overflow, which would fire immediately
+    // and hammer the RPC in a busy loop.
+    pollMs: parsePositiveIntEnv(env, "POLL_MS", "4000", 3_600_000),
   };
 }
