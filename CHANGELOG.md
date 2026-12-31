@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.1
+
+- Aligned to pluco-core b46ac3e (adversarial comb): watched collections no longer watch the removed `PlucoCollection` `TreasurySet`/`FeeSet` events (collection fee/treasury are immutable at deploy; both events still exist on Storefront/Marketplace/Factory and stay watched there), and now record `DefaultRoyaltyUpdated` and `WithdrawnTo`. Storefront and Marketplace `WithdrawnTo` (the `withdrawTo` credit escape hatch) are watched and recorded in `contract_events` with their source. Event drift tests cover the new signatures and assert the dead collection events stay gone. CI now installs with `npm ci` on the `.nvmrc` Node and never cancels main runs.
+
 ## 0.5.0
 
 - Full event coverage: watched collections now also record every `PlucoCollection` admin/mint event (`ArtMinted`, `ContractURIUpdated`, `SaleToggled`, `ProvenanceCommitted`, `FeeAccrued`, `ProceedsWithdrawn`, `Withdrawn`, `TreasurySet`, `FeeSet`, approvals, metadata updates) plus ERC-1155 `URI`, and optional `ATTESTATION_ADDRESS` records `PlucoCreatorAttestation` claim events — all verbatim in `contract_events` with their source. Drift tests now cover Collection and CreatorAttestation artifacts too.

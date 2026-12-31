@@ -20,12 +20,13 @@ export interface DecodedLog {
 
 /**
  * Admin/auxiliary events recorded verbatim in `contract_events` with their
- * source, since several names (Withdrawn, FeeSet, TreasurySet,
+ * source, since several names (Withdrawn, WithdrawnTo, FeeSet, TreasurySet,
  * OwnershipTransferred) exist on both PlucoStorefront and PlucoMarketplace
  * with different argument shapes.
  */
 export const CONTRACT_EVENT_NAMES = new Set([
   "Withdrawn",
+  "WithdrawnTo",
   "VoucherSignerSet",
   "TreasurySet",
   "FeeSet",
@@ -49,6 +50,7 @@ export const CONTRACT_EVENT_NAMES = new Set([
   "ProvenanceCommitted",
   "ArtMinted",
   "FeeAccrued",
+  "DefaultRoyaltyUpdated",
   "ProceedsWithdrawn",
   // ERC-1155 metadata updates on watched collections.
   "URI",
@@ -360,7 +362,7 @@ export async function applyLog(repo: Repository, log: DecodedLog): Promise<void>
     default: {
       if (CONTRACT_EVENT_NAMES.has(log.eventName) || log.source !== undefined) {
         await repo.recordContractEvent({
-          // Withdrawn with a paymentToken can only be the marketplace;
+          // Withdrawn/WithdrawnTo with a paymentToken can only be the marketplace;
           // without a source hint that is the safest attribution.
           source: log.source ?? (log.args.paymentToken !== undefined ? "marketplace" : "storefront"),
           eventName: log.eventName,

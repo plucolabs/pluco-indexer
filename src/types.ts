@@ -166,7 +166,7 @@ export interface MarketSaleRecord {
 
 /**
  * One row of `contract_events`: admin/auxiliary events from either contract
- * (Withdrawn, FeeSet, TreasurySet, RoyaltySet, VoucherSignerSet,
+ * (Withdrawn, WithdrawnTo, FeeSet, TreasurySet, RoyaltySet, VoucherSignerSet,
  * RegistrySet, PaymentTokenSet, OwnershipTransferred, Paused, Unpaused,
  * approvals, metadata updates) recorded verbatim with their source.
  */

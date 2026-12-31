@@ -85,10 +85,21 @@ describe("adversarial comb regressions", () => {
       args: { claimId: "0x" + "11".repeat(32), collection: COLLECTION, tokenId: 1n, creator: ALICE, statementHash: "0x" + "22".repeat(32), contentHash: "0x" + "33".repeat(32), validUntil: 2000000000n, nonce: 0n, evidenceURI: "ipfs://e" },
       blockNumber: 11n, transactionHash: "0xb", logIndex: 0, source: "attestation", address: ATTESTATION,
     });
+    await applyLog(repo, {
+      eventName: "DefaultRoyaltyUpdated", args: { receiver: ALICE, feeBps: 500n },
+      blockNumber: 12n, transactionHash: "0xc", logIndex: 0, source: "collection", address: COLLECTION,
+    });
+    await applyLog(repo, {
+      eventName: "WithdrawnTo", args: { account: ALICE, recipient: BOB, amount: 42n },
+      blockNumber: 12n, transactionHash: "0xc", logIndex: 1, source: "collection", address: COLLECTION,
+    });
     expect(repo.contractEvents.map((e) => `${e.source}:${e.eventName}`)).toEqual([
       "collection:ArtMinted",
       "attestation:CreatorClaimed",
+      "collection:DefaultRoyaltyUpdated",
+      "collection:WithdrawnTo",
     ]);
+    expect(repo.contractEvents[3].args).toMatchObject({ account: ALICE, recipient: BOB, amount: "42" });
     expect(repo.contractEvents[0].address).toBe(COLLECTION);
   });
 

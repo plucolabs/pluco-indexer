@@ -37,20 +37,27 @@ describe("event alignment with pluco-core", () => {
   it("covers the storefront and marketplace event names", () => {
     const storefront = STOREFRONT_EVENTS.map((e) => e.name);
     const marketplace = MARKETPLACE_EVENTS.map((e) => e.name);
-    for (const name of ["RangeReserved", "Mint", "VoucherRedeemed", "VoucherInvalidated", "Transfer", "Withdrawn", "VoucherSignerSet", "RoyaltySet"]) {
+    for (const name of ["RangeReserved", "Mint", "VoucherRedeemed", "VoucherInvalidated", "Transfer", "Withdrawn", "WithdrawnTo", "VoucherSignerSet", "RoyaltySet"]) {
       expect(storefront).toContain(name);
     }
-    for (const name of ["Listed", "PriceUpdated", "Delisted", "Sold", "OfferMade", "OfferCancelled", "OfferExpired", "OfferAccepted", "Withdrawn", "PaymentTokenSet"]) {
+    for (const name of ["Listed", "PriceUpdated", "Delisted", "Sold", "OfferMade", "OfferCancelled", "OfferExpired", "OfferAccepted", "Withdrawn", "WithdrawnTo", "PaymentTokenSet"]) {
       expect(marketplace).toContain(name);
     }
     expect(REGISTRY_EVENTS.map((e) => e.name)).toContain("CollectionRegistered");
     expect(FACTORY_EVENTS.map((e) => e.name)).toContain("CollectionCreated");
-    for (const name of ["ContractURIUpdated", "SaleToggled", "ProvenanceCommitted", "ArtMinted", "FeeAccrued", "ProceedsWithdrawn"]) {
+    for (const name of ["ContractURIUpdated", "SaleToggled", "ProvenanceCommitted", "ArtMinted", "FeeAccrued", "DefaultRoyaltyUpdated", "ProceedsWithdrawn", "Withdrawn", "WithdrawnTo"]) {
       expect(COLLECTION_EVENTS.map((e) => e.name)).toContain(name);
     }
     for (const name of ["CreatorClaimed", "CreatorClaimRevoked", "CreatorClaimSuperseded", "CreatorClaimReported"]) {
       expect(ATTESTATION_EVENTS.map((e) => e.name)).toContain(name);
     }
+    // PlucoCollection fee/treasury are immutable: no TreasurySet/FeeSet there
+    // (both still exist on Storefront/Marketplace/Factory).
+    expect(COLLECTION_EVENTS.map((e) => e.name)).not.toContain("TreasurySet");
+    expect(COLLECTION_EVENTS.map((e) => e.name)).not.toContain("FeeSet");
+    expect(STOREFRONT_EVENTS.map((e) => e.name)).toContain("TreasurySet");
+    expect(MARKETPLACE_EVENTS.map((e) => e.name)).toContain("FeeSet");
+    expect(FACTORY_EVENTS.map((e) => e.name)).toContain("FeeSet");
   });
 
   it.skipIf(!hasArtifacts)("matches every PlucoStorefront event signature in the core artifact", () => {

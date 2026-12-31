@@ -92,11 +92,28 @@ describe("PlucoMarketplace event handlers", () => {
       source: "storefront",
     });
     await applyLog(repo, { eventName: "FeeSet", args: { feeBps: 250n }, logIndex: 9, ...base });
+    await applyLog(repo, {
+      eventName: "WithdrawnTo",
+      args: { account: SELLER, recipient: BUYER, amount: "50", paymentToken: ZERO },
+      logIndex: 10,
+      ...base,
+    });
+    await applyLog(repo, {
+      eventName: "WithdrawnTo",
+      args: { account: SELLER, recipient: BUYER, amount: "25" },
+      logIndex: 11,
+      blockNumber: 200n,
+      transactionHash: "0xmkt",
+      source: "storefront",
+    });
     expect(repo.contractEvents.map((e) => `${e.source}:${e.eventName}`)).toEqual([
       "marketplace:Withdrawn",
       "storefront:Withdrawn",
       "marketplace:FeeSet",
+      "marketplace:WithdrawnTo",
+      "storefront:WithdrawnTo",
     ]);
+    expect(repo.contractEvents[3].args).toMatchObject({ recipient: BUYER, paymentToken: ZERO });
     expect(repo.contractEvents[0].args.paymentToken).toBe(ZERO);
   });
 

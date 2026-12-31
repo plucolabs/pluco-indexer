@@ -23,6 +23,10 @@ export const VOUCHER_REDEEMED = parseAbiItem(
   "event VoucherRedeemed(bytes32 indexed voucherHash, uint256 indexed rangeId, uint256 indexed tokenId, address buyer, address creator, uint256 price, uint256 fee)",
 );
 export const STOREFRONT_WITHDRAWN = parseAbiItem("event Withdrawn(address indexed account, uint256 amount)");
+// Same signature on PlucoStorefront and PlucoCollection (withdrawTo).
+export const WITHDRAWN_TO = parseAbiItem(
+  "event WithdrawnTo(address indexed account, address indexed recipient, uint256 amount)",
+);
 export const VOUCHER_SIGNER_SET = parseAbiItem("event VoucherSignerSet(address voucherSigner)");
 export const TREASURY_SET = parseAbiItem("event TreasurySet(address treasury)");
 export const FEE_SET = parseAbiItem("event FeeSet(uint96 feeBps)");
@@ -43,6 +47,7 @@ export const STOREFRONT_EVENTS = [
   MINT,
   VOUCHER_REDEEMED,
   STOREFRONT_WITHDRAWN,
+  WITHDRAWN_TO,
   VOUCHER_SIGNER_SET,
   TREASURY_SET,
   FEE_SET,
@@ -77,6 +82,9 @@ export const OFFER_ACCEPTED = parseAbiItem(
 export const MARKETPLACE_WITHDRAWN = parseAbiItem(
   "event Withdrawn(address indexed account, uint256 amount, address paymentToken)",
 );
+export const MARKETPLACE_WITHDRAWN_TO = parseAbiItem(
+  "event WithdrawnTo(address indexed account, address indexed recipient, uint256 amount, address paymentToken)",
+);
 export const REGISTRY_SET = parseAbiItem("event RegistrySet(address registry)");
 export const PAYMENT_TOKEN_SET = parseAbiItem("event PaymentTokenSet(address indexed paymentToken, bool allowed)");
 export const PAUSED = parseAbiItem("event Paused(address account)");
@@ -92,6 +100,7 @@ export const MARKETPLACE_EVENTS = [
   OFFER_EXPIRED,
   OFFER_ACCEPTED,
   MARKETPLACE_WITHDRAWN,
+  MARKETPLACE_WITHDRAWN_TO,
   REGISTRY_SET,
   TREASURY_SET,
   FEE_SET,
@@ -142,6 +151,11 @@ export const SALE_TOGGLED = parseAbiItem("event SaleToggled(bool open)");
 export const PROVENANCE_COMMITTED = parseAbiItem("event ProvenanceCommitted(string provenanceHash)");
 export const ART_MINTED = parseAbiItem("event ArtMinted(address indexed to, uint256 indexed tokenId, string uri)");
 export const FEE_ACCRUED = parseAbiItem("event FeeAccrued(address indexed treasury, uint256 amount)");
+// Collection fee/treasury are immutable at deploy (no TreasurySet/FeeSet);
+// the default royalty is the one owner-adjustable split left.
+export const DEFAULT_ROYALTY_UPDATED = parseAbiItem(
+  "event DefaultRoyaltyUpdated(address indexed receiver, uint96 feeBps)",
+);
 export const PROCEEDS_WITHDRAWN = parseAbiItem("event ProceedsWithdrawn(address indexed recipient, uint256 amount)");
 export const URI_UPDATED = parseAbiItem("event URI(string value, uint256 indexed id)");
 
@@ -163,10 +177,10 @@ export const COLLECTION_EVENTS = [
   PROVENANCE_COMMITTED,
   ART_MINTED,
   FEE_ACCRUED,
+  DEFAULT_ROYALTY_UPDATED,
   PROCEEDS_WITHDRAWN,
   STOREFRONT_WITHDRAWN,
-  TREASURY_SET,
-  FEE_SET,
+  WITHDRAWN_TO,
   APPROVAL,
   APPROVAL_FOR_ALL,
   OWNERSHIP_TRANSFERRED,
