@@ -1,12 +1,13 @@
 {
   "name": "@plucolabs/pluco-indexer",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "Indexer for the unified pluco-core contracts (Storefront, Marketplace, Registry, Factory, CreatorAttestation and collection Transfer/TransferSingle/TransferBatch/admin events) on Base with Postgres storage and a small read API",
   "license": "MIT",
   "type": "module",
   "main": "./dist/main.js",
   "files": [
     "dist",
+    "docs/DEPLOY-FREE.md",
     "CHANGELOG.md",
     "README.md",
     "LICENSE"
@@ -25,7 +26,8 @@
     "test:coverage": "vitest run --coverage",
     "typecheck": "tsc --noEmit",
     "dev": "tsx watch src/main.ts",
-    "prepublishOnly": "npm run typecheck && npm run build"
+    "prepublishOnly": "npm run typecheck && npm run build",
+    "index:once": "RUN_ONCE=1 node dist/main.js"
   },
   "keywords": [
     "pluco",

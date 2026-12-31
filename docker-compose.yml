@@ -16,11 +16,7 @@ services:
       retries: 10
 
   indexer:
-    image: node:22-alpine
-    working_dir: /app
-    volumes:
-      - .:/app
-    command: sh -c "npm ci && npm run build && npm start"
+    build: .
     environment:
       DATABASE_URL: postgres://pluco:pluco@postgres:5432/pluco
       BASE_RPC_URL: ${BASE_RPC_URL:-https://mainnet.base.org}
@@ -34,6 +30,8 @@ services:
       START_BLOCK: ${START_BLOCK:-0}
       CHUNK_SIZE: ${CHUNK_SIZE:-2000}
       POLL_MS: ${POLL_MS:-4000}
+      PG_POOL_MAX: ${PG_POOL_MAX:-10}
+      CORS_ORIGIN: ${CORS_ORIGIN:-*}
       PORT: 8787
     ports:
       - "8787:8787"

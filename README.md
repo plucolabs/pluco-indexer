@@ -15,7 +15,7 @@ DATABASE_URL=postgres://pluco:pluco@localhost:5432/pluco \
 STOREFRONT_ADDRESS=0x... START_BLOCK=0 npm run dev
 ```
 
-`docker compose up` runs Postgres and the indexer together. The schema is applied on startup via `PgRepository.migrate()`.
+`docker compose up` builds the production `Dockerfile` and runs Postgres and the indexer together. The schema is applied on startup via `PgRepository.migrate()` (retried with backoff, so a waking serverless Postgres does not crash-loop the service).
 
 ## Configuration
 
@@ -32,6 +32,13 @@ STOREFRONT_ADDRESS=0x... START_BLOCK=0 npm run dev
 - `CHUNK_SIZE` — blocks per `getLogs` call (default `2000`)
 - `PORT` — API port (default `8787`)
 - `POLL_MS` — delay between polls (default `4000`)
+- `RUN_ONCE` — `1` indexes to head once and exits instead of serving the API/poll loop (scheduled-job hosts; cursors make runs resumable)
+- `PG_POOL_MAX` — Postgres pool size (default `10`; keep small, e.g. `5`, on free/serverless Postgres)
+- `CORS_ORIGIN` — read-API CORS origin: `*` (default), `none`, or one http(s) origin
+
+## Deploying free
+
+See [docs/DEPLOY-FREE.md](docs/DEPLOY-FREE.md): Neon Free Postgres plus this repo's Docker image as a 15-minute scheduled `RUN_ONCE=1` job (or serve mode with `POLL_MS=900000`), why Cloudflare Workers/D1 cannot run this service, the cadence math that keeps Neon compute inside its free allowance, and the exact production environment. Set `START_BLOCK` to the contract deployment block, never `0` on Base.
 
 ## API
 
@@ -63,7 +70,7 @@ curl http://localhost:8787/collections/0x00000000000000000000000000000000000000a
 - `GET /collections/:address/tokens/:tokenId/balances` — non-zero ERC-1155 holders of one token
 - `GET /collections/:address/tokens/:tokenId/balances/:owner` — one ERC-1155 balance row (0 for a sold-out holder), or 404 when never seen
 
-List endpoints accept `?limit=` (1–1000, default 1000; `/market/sales` defaults to 100) and `?offset=`; invalid values return 400. `HEAD` mirrors `GET` without a body.
+The API sends CORS headers (`CORS_ORIGIN`) and answers `OPTIONS` preflight so the pluco web app can call it cross-origin from the browser. List endpoints accept `?limit=` (1–1000, default 1000; `/market/sales` defaults to 100) and `?offset=`; invalid values return 400. `HEAD` mirrors `GET` without a body.
 
 ## Data model
 
@@ -77,6 +84,7 @@ Collection discovery: registry/factory events, marketplace `Listed`/`OfferMade`,
 - `npm run build` — tsc build to `dist/`
 - `npm run typecheck` — `tsc --noEmit`
 - `npm start` — run `dist/main.js`
+- `npm run index:once` — one indexing pass to head, then exit (`RUN_ONCE=1`)
 - `npm test` — vitest (storefront + marketplace handler, API, config and cursor tests against an in-memory repository, event-signature drift tests when the pluco-core artifacts are present, plus Postgres tests when `TEST_DATABASE_URL` is set)
 - `npm run test:coverage` — vitest with v8 coverage
 

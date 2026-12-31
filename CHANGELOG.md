@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.0
+
+- Free-host deploy prep (`docs/DEPLOY-FREE.md`): honest verdict that Cloudflare Workers Free (10 ms CPU, 50 subrequests per invocation) and D1 (SQLite) cannot run this Postgres poller, and the genuinely free architecture that fits — Neon Free Postgres (no card, 1 GB, 100 CU-hours/month) with a 15-minute scheduled run, including the cadence math (continuous polling keeps Neon compute awake ~182 CU-hours/month and gets suspended mid-month; 15-minute runs fit) and production environment (`START_BLOCK` at the deployment block, `CONFIRMATIONS=12`). Deploy itself still needs the unified contracts deployed on Base plus provider sign-ins for the database/host secrets.
+- `RUN_ONCE=1` scheduled-job mode: migrate, index to head once, log the cursor, exit — no API server. `npm run index:once` wraps it.
+- Startup migration retries with exponential backoff so a waking scale-to-zero Postgres does not crash-loop the service or kill a one-shot run.
+- Production `Dockerfile` (multi-stage, `npm ci`, non-root, healthcheck) and `.dockerignore`; docker compose now builds that image instead of mounting source and installing at runtime, and passes through `PG_POOL_MAX`/`CORS_ORIGIN`.
+- Read API is browser-callable: CORS headers plus `OPTIONS` preflight (`CORS_ORIGIN`: `*` default, `none`, or one http(s) origin), `Allow` on 405, `x-content-type-options: nosniff`.
+- `PG_POOL_MAX` config (default 10) for small free/serverless Postgres pools; Neon-style `DATABASE_URL` with `sslmode=verify-full` covered by tests.
+- CI workflow hardening prepared locally (npm ci against the lockfile, Node from `.nvmrc`, only pull-request runs cancel in progress, checkout credentials not persisted); the GitHub App cannot push workflow files, so that change rides separately from this release push.
+
 ## 0.5.1
 
 - Aligned to pluco-core b46ac3e (adversarial comb): watched collections no longer watch the removed `PlucoCollection` `TreasurySet`/`FeeSet` events (collection fee/treasury are immutable at deploy; both events still exist on Storefront/Marketplace/Factory and stay watched there), and now record `DefaultRoyaltyUpdated` and `WithdrawnTo`. Storefront and Marketplace `WithdrawnTo` (the `withdrawTo` credit escape hatch) are watched and recorded in `contract_events` with their source. Event drift tests cover the new signatures and assert the dead collection events stay gone.

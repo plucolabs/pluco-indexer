@@ -5,6 +5,12 @@ export interface ServiceConfig extends IndexerConfig {
   databaseUrl: string;
   port: number;
   pollMs: number;
+  /** Index to head once and exit (cron/scheduled-job hosts) instead of serving. */
+  runOnce: boolean;
+  /** Postgres pool size; keep small on free/serverless Postgres. */
+  pgPoolMax: number;
+  /** CORS origin for the public read API; "*" by default, null disables CORS. */
+  corsOrigin: string | null;
 }
 
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
@@ -32,6 +38,31 @@ function parsePositiveIntEnv(env: Record<string, string | undefined>, name: stri
     throw new Error(`${name} must be a positive integer up to ${max}, got ${JSON.stringify(raw)}`);
   }
   return value;
+}
+
+function parseBooleanEnv(env: Record<string, string | undefined>, name: string): boolean {
+  const raw = envValue(env, name);
+  if (raw === undefined) return false;
+  if (raw === "1" || raw.toLowerCase() === "true") return true;
+  if (raw === "0" || raw.toLowerCase() === "false") return false;
+  throw new Error(`${name} must be 1/true or 0/false, got ${JSON.stringify(raw)}`);
+}
+
+/** "*" (default), "none", or a single http(s) origin such as https://pluco.example. */
+function parseCorsOriginEnv(env: Record<string, string | undefined>): string | null {
+  const raw = envValue(env, "CORS_ORIGIN") ?? "*";
+  if (raw === "*") return "*";
+  if (raw.toLowerCase() === "none") return null;
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error(`CORS_ORIGIN must be "*", "none" or an http(s) origin, got ${JSON.stringify(raw)}`);
+  }
+  if ((url.protocol !== "http:" && url.protocol !== "https:") || url.pathname !== "/" || url.search || url.hash) {
+    throw new Error(`CORS_ORIGIN must be "*", "none" or an http(s) origin, got ${JSON.stringify(raw)}`);
+  }
+  return url.origin;
 }
 
 function parseAddressEnv(
@@ -127,5 +158,8 @@ export function parseConfig(env: Record<string, string | undefined> = process.en
     // Cap below setTimeout's 2^31-1 overflow, which would fire immediately
     // and hammer the RPC in a busy loop.
     pollMs: parsePositiveIntEnv(env, "POLL_MS", "4000", 3_600_000),
+    runOnce: parseBooleanEnv(env, "RUN_ONCE"),
+    pgPoolMax: parsePositiveIntEnv(env, "PG_POOL_MAX", "10", 50),
+    corsOrigin: parseCorsOriginEnv(env),
   };
 }

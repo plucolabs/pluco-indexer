@@ -3,12 +3,13 @@ import { createApi } from "./api.js";
 import { parseConfig } from "./config.js";
 import { createPublicBaseClient, pollOnce } from "./indexer.js";
 import { PgRepository } from "./repository.js";
+import { withRetry } from "./retry.js";
 
 const config = parseConfig();
 
 const pool = new Pool({
   connectionString: config.databaseUrl,
-  max: 10,
+  max: config.pgPoolMax,
   connectionTimeoutMillis: 10_000,
   idleTimeoutMillis: 30_000,
 });
@@ -18,10 +19,29 @@ pool.on("error", (error) => {
   console.error("postgres pool error", error);
 });
 const repo = new PgRepository(pool);
-await repo.migrate();
+// Serverless Postgres may need a wake-up on first connect; retry the
+// migration instead of crash-looping (fatal for a one-shot cron run).
+await withRetry(() => repo.migrate(), {
+  onRetry: (error, attempt) => console.error(`database migrate attempt ${attempt} failed, retrying`, error),
+});
 
 const client = createPublicBaseClient(config.rpcUrl);
-const api = createApi(repo);
+
+if (config.runOnce) {
+  // Scheduled-job mode for free hosts: index to head once, then exit.
+  // Cursors in Postgres make every run resumable and idempotent, so a
+  // missed or overlapping schedule only delays freshness, never corrupts.
+  try {
+    const head = await pollOnce(repo, client, config);
+    const cursor = await repo.getCursor();
+    console.log(`pluco-indexer run-once complete: head ${head}, lastIndexedBlock ${cursor ?? "none"}`);
+  } finally {
+    await pool.end();
+  }
+  process.exit(0);
+}
+
+const api = createApi(repo, { corsOrigin: config.corsOrigin });
 api.on("error", (error) => {
   console.error("api server error", error);
   process.exitCode = 1;
