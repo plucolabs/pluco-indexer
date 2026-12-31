@@ -2,7 +2,7 @@
 
 ## 0.5.1
 
-- Aligned to pluco-core b46ac3e (adversarial comb): watched collections no longer watch the removed `PlucoCollection` `TreasurySet`/`FeeSet` events (collection fee/treasury are immutable at deploy; both events still exist on Storefront/Marketplace/Factory and stay watched there), and now record `DefaultRoyaltyUpdated` and `WithdrawnTo`. Storefront and Marketplace `WithdrawnTo` (the `withdrawTo` credit escape hatch) are watched and recorded in `contract_events` with their source. Event drift tests cover the new signatures and assert the dead collection events stay gone. CI now installs with `npm ci` on the `.nvmrc` Node and never cancels main runs.
+- Aligned to pluco-core b46ac3e (adversarial comb): watched collections no longer watch the removed `PlucoCollection` `TreasurySet`/`FeeSet` events (collection fee/treasury are immutable at deploy; both events still exist on Storefront/Marketplace/Factory and stay watched there), and now record `DefaultRoyaltyUpdated` and `WithdrawnTo`. Storefront and Marketplace `WithdrawnTo` (the `withdrawTo` credit escape hatch) are watched and recorded in `contract_events` with their source. Event drift tests cover the new signatures and assert the dead collection events stay gone.
 
 ## 0.5.0
 
