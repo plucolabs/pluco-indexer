@@ -16,6 +16,18 @@ export interface DecodedLog {
   startBlock?: bigint;
   /** Emitting contract address, when known. */
   address?: string;
+  /**
+   * Registry row re-read by the poller for CollectionRegistered /
+   * CollectionMetadataUpdated. setNameCategory's log carries neither the
+   * new name nor category (only the unchanged metadataURI), so without
+   * this re-read the stored name/category would stay stale forever.
+   */
+  registryCollection?: {
+    artist: string | null;
+    name: string | null;
+    category: string | null;
+    metadataUri: string | null;
+  } | null;
 }
 
 /**
@@ -92,7 +104,7 @@ export async function applyLog(repo: Repository, log: DecodedLog): Promise<void>
     creator: unknown,
     name: unknown,
     category: unknown,
-    updateCreator = false,
+    options: { updateCreator?: boolean; metadataUri?: string | null; updateMetadata?: boolean } = {},
   ): Promise<void> => {
     const addr = s(address);
     if (!/^0x[0-9a-fA-F]{40}$/.test(addr)) return;
@@ -109,7 +121,9 @@ export async function applyLog(repo: Repository, log: DecodedLog): Promise<void>
       // RPC chunks. Registry/marketplace discoveries may pre-date their
       // discovery, so they keep the operator start block.
       startBlock: source === "factory" ? blockNumber : collectionStart,
-      updateCreator,
+      updateCreator: options.updateCreator,
+      metadataUri: options.metadataUri ?? null,
+      updateMetadata: options.updateMetadata,
     });
   };
 
@@ -129,7 +143,7 @@ export async function applyLog(repo: Repository, log: DecodedLog): Promise<void>
         rangeId: num(log, "rangeId"),
         voucherHash: s(log.args.voucherHash),
         creator: s(log.args.creator),
-        buyer: null,
+        buyer: opt(log.args.buyer),
         rangeStart: num(log, "rangeStart"),
         rangeEnd: num(log, "rangeEnd"),
         price: num(log, "price"),
@@ -236,7 +250,10 @@ export async function applyLog(repo: Repository, log: DecodedLog): Promise<void>
 
     // ------------------------------------------- PlucoRegistry / PlucoFactory
     case "CollectionRegistered": {
-      await discover(log.args.collection, "registry", log.args.artist, log.args.name, log.args.category);
+      // The log omits metadataURI; the poller's registry re-read fills it.
+      await discover(log.args.collection, "registry", log.args.artist, log.args.name, log.args.category, {
+        metadataUri: log.registryCollection?.metadataUri ?? null,
+      });
       return;
     }
     case "CollectionCreated": {
@@ -248,9 +265,42 @@ export async function applyLog(repo: Repository, log: DecodedLog): Promise<void>
       await repo.setCollectionActive(s(log.args.collection), log.args.active === true || log.args.active === "true");
       return;
     }
-    case "CollectionMetadataUpdated":
+    case "CollectionMetadataUpdated": {
+      // Emitted by setMetadataURI (new URI in the log) and by
+      // setNameCategory (new name/category NOT in the log; the URI is the
+      // unchanged one). Name/category/artist therefore come from the
+      // poller's registry re-read when present; without it the stored
+      // name/category are preserved and only the URI moves.
+      const reread = log.registryCollection;
+      await discover(
+        log.args.collection,
+        "registry",
+        reread?.artist ?? null,
+        reread?.name ?? null,
+        reread?.category ?? null,
+        {
+          updateCreator: reread?.artist != null,
+          metadataUri: opt(log.args.metadataURI) ?? reread?.metadataUri ?? null,
+          updateMetadata: true,
+        },
+      );
+      await repo.recordContractEvent({
+        source: "registry",
+        eventName: log.eventName,
+        address: log.address ?? null,
+        args: stringifyArgs(log.args),
+        blockNumber,
+        txHash: log.transactionHash,
+        logIndex,
+      });
+      return;
+    }
     case "CollectionArtistChanged": {
-      await discover(log.args.collection, "registry", log.args.newArtist ?? null, null, null, log.eventName === "CollectionArtistChanged");
+      // syncArtist (permissionless since core 9a7c378) emits this only when
+      // the recorded artist actually changes; the event is unchanged.
+      await discover(log.args.collection, "registry", log.args.newArtist ?? null, null, null, {
+        updateCreator: true,
+      });
       await repo.recordContractEvent({
         source: "registry",
         eventName: log.eventName,
@@ -292,6 +342,13 @@ export async function applyLog(repo: Repository, log: DecodedLog): Promise<void>
       return;
     }
     case "Delisted": {
+      // Core 9a7c378 emits Delisted on EVERY listing close (cancel, buy,
+      // acceptOffer closing a listing, relist superseding one), always
+      // before the Sold/OfferAccepted/Listed log of the same transaction.
+      // Closing is idempotent and (block, logIndex)-guarded in both
+      // repositories, so Delisted-then-Sold, Sold-then-Delisted replay,
+      // and duplicate Delisted all converge on one closed listing and
+      // never create or double-count a sale (sales dedupe by tx/log).
       await repo.closeMarketListing(num(log, "listingId"), blockNumber, log.transactionHash, logIndex);
       return;
     }

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.2
+
+- Aligned to pluco-core 9a7c378 (since 8de1554).
+- Storefront `RangeReserved` gains `buyer` (non-indexed, after `creator`): ABI/decode updated, the buyer is stored in the existing `ranges.buyer` column (migration adds it to very old databases; replays backfill a null buyer) and exposed on `GET /listings`. The old signature would not have matched the new logs at all.
+- Marketplace `Delisted` is now emitted on every listing close (cancel, buy, acceptOffer closing the token's listing, relist superseding one), always before the `Sold`/`OfferAccepted`/`Listed` log of the same transaction. The handler was already idempotent and (block, logIndex)-guarded; verified by tests that Delisted-then-Sold, Sold-then-Delisted replay, acceptOffer, cancel and relist each close the listing exactly once with no double-counted sale and no resurrection. The guarded `buy(listingId, maxPrice, expectedPaymentToken)` overload leaves `Sold` unchanged (signature pinned in tests).
+- Registry `setNameCategory` emits `CollectionMetadataUpdated(collection, metadataURI)` without the new name/category, so the poller now re-reads `get(collection)` (at the confirmed head, latest as fallback, cached per collection per chunk) for `CollectionRegistered`/`CollectionMetadataUpdated` and overwrites stored name/category/artist/metadata URI — an empty category overwrites too. A failed re-read aborts the chunk before applying or advancing the cursor. `collections.metadata_uri` is stored (additive migration) and exposed as `metadataUri` on `GET /collections`; `CollectionRegistered` now also fills it via the same re-read. Permissionless `syncArtist` still emits the unchanged `CollectionArtistChanged` (no `ArtistSynced` event exists in core), already handled.
+- Factory `collectionsPage` is read-only and the new core errors/constants emit nothing: no indexing change. Event drift tests pass against the 9a7c378 forge artifacts (`PLUCO_CORE_OUT`).
+
 ## 0.6.1
 
 - Aligned to pluco-core 8de1554 (deploy-readiness comb): no event signature changed, so coverage is unchanged and drift tests still pass.

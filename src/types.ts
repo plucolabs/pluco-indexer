@@ -194,6 +194,14 @@ export interface EnsureCollectionRecord {
   startBlock: string;
   /** CollectionArtistChanged: overwrite the stored creator instead of first-writer-wins. */
   updateCreator?: boolean;
+  /** Registry metadata URI, when the discovering event/re-read carries it. */
+  metadataUri?: string | null;
+  /**
+   * CollectionMetadataUpdated (setMetadataURI / setNameCategory): overwrite
+   * stored name/category/metadataUri with the values supplied (a null field
+   * still preserves the stored one; an empty category overwrites).
+   */
+  updateMetadata?: boolean;
 }
 
 export type CollectionStandard = "erc721" | "erc1155";
@@ -204,6 +212,8 @@ export interface CollectionRecord {
   creator: string | null;
   name: string | null;
   category: string | null;
+  /** Latest registry metadata URI seen (null until a registry event/re-read supplies it). */
+  metadataUri: string | null;
   source: CollectionSource;
   /** Detected from watched logs: Transfer => erc721, TransferSingle/Batch => erc1155. */
   standard: CollectionStandard | null;

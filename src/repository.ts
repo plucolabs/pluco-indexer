@@ -89,7 +89,7 @@ export class PgRepository implements Repository {
     await this.pool.query(
       `INSERT INTO ranges (range_id, voucher_hash, creator, buyer, range_start, range_end, price, expires_at, invalidated, block_number, tx_hash)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8, EXISTS (SELECT 1 FROM invalidated_vouchers WHERE voucher_hash = $2),$9,$10)
-       ON CONFLICT DO NOTHING`,
+       ON CONFLICT (range_id) DO UPDATE SET buyer = COALESCE(ranges.buyer, EXCLUDED.buyer)`,
       [
         range.rangeId,
         range.voucherHash,
@@ -422,16 +422,20 @@ export class PgRepository implements Repository {
 
   async ensureCollection(collection: EnsureCollectionRecord): Promise<void> {
     await this.pool.query(
-      `INSERT INTO collections (address, creator, name, category, source, active, discovered_block, last_indexed_block)
-       VALUES (lower($1),$2,$3,$4,$5,TRUE,$6,$7::numeric - 1)
+      `INSERT INTO collections (address, creator, name, category, metadata_uri, source, active, discovered_block, last_indexed_block)
+       VALUES (lower($1),$2,$3,$4,$9,$5,TRUE,$6,$7::numeric - 1)
        ON CONFLICT (address) DO UPDATE SET
          creator = CASE WHEN $8 AND EXCLUDED.creator IS NOT NULL THEN EXCLUDED.creator
                         ELSE COALESCE(collections.creator, EXCLUDED.creator) END,
-         name = COALESCE(collections.name, EXCLUDED.name),
-         category = COALESCE(collections.category, EXCLUDED.category),
+         name = CASE WHEN $10 AND EXCLUDED.name IS NOT NULL THEN EXCLUDED.name
+                     ELSE COALESCE(collections.name, EXCLUDED.name) END,
+         category = CASE WHEN $10 AND EXCLUDED.category IS NOT NULL THEN EXCLUDED.category
+                         ELSE COALESCE(collections.category, EXCLUDED.category) END,
+         metadata_uri = CASE WHEN $10 AND EXCLUDED.metadata_uri IS NOT NULL THEN EXCLUDED.metadata_uri
+                             ELSE COALESCE(collections.metadata_uri, EXCLUDED.metadata_uri) END,
          source = CASE WHEN collections.source = 'config' AND EXCLUDED.source <> 'config'
                        THEN EXCLUDED.source ELSE collections.source END`,
-      [collection.address, collection.creator, collection.name, collection.category, collection.source, collection.discoveredBlock, collection.startBlock, collection.updateCreator === true],
+      [collection.address, collection.creator, collection.name, collection.category, collection.source, collection.discoveredBlock, collection.startBlock, collection.updateCreator === true, collection.metadataUri ?? null, collection.updateMetadata === true],
     );
   }
 
@@ -441,7 +445,7 @@ export class PgRepository implements Repository {
 
   async getCollections(page?: PageOptions): Promise<CollectionRecord[]> {
     const result = await this.pool.query(
-      `SELECT address, creator, name, category, source, standard, active,
+      `SELECT address, creator, name, category, metadata_uri AS "metadataUri", source, standard, active,
               discovered_block AS "discoveredBlock", last_indexed_block AS "lastIndexedBlock"
        FROM collections ORDER BY discovered_block, address${pageClause(page)}`,
     );
@@ -701,8 +705,11 @@ export class InMemoryRepository implements Repository {
   }
 
   async upsertRange(range: RangeRecord): Promise<void> {
-    if (!this.ranges.has(range.rangeId)) {
+    const existing = this.ranges.get(range.rangeId);
+    if (!existing) {
       this.ranges.set(range.rangeId, { ...range, invalidated: this.invalidatedVouchers.has(range.voucherHash) });
+    } else if (existing.buyer === null && range.buyer !== null) {
+      existing.buyer = range.buyer; // replay backfills a pre-buyer-field row
     }
   }
 
@@ -904,8 +911,13 @@ export class InMemoryRepository implements Repository {
     const existing = this.collections.get(address);
     if (existing) {
       existing.creator = collection.updateCreator && collection.creator ? collection.creator : existing.creator ?? collection.creator;
-      existing.name = existing.name ?? collection.name;
-      existing.category = existing.category ?? collection.category;
+      existing.name = collection.updateMetadata && collection.name !== null ? collection.name : existing.name ?? collection.name;
+      existing.category =
+        collection.updateMetadata && collection.category !== null ? collection.category : existing.category ?? collection.category;
+      existing.metadataUri =
+        collection.updateMetadata && collection.metadataUri != null
+          ? collection.metadataUri
+          : existing.metadataUri ?? collection.metadataUri ?? null;
       if (existing.source === "config" && collection.source !== "config") existing.source = collection.source;
       return;
     }
@@ -914,6 +926,7 @@ export class InMemoryRepository implements Repository {
       creator: collection.creator,
       name: collection.name,
       category: collection.category,
+      metadataUri: collection.metadataUri ?? null,
       source: collection.source,
       standard: null,
       active: true,

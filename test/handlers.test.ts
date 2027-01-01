@@ -15,6 +15,7 @@ describe("event handlers", () => {
         rangeId: 1n,
         voucherHash: "0x" + "11".repeat(32),
         creator: "0xCreator",
+        buyer: "0xBuyer",
         rangeStart: 1n,
         rangeEnd: 3n,
         price: "100000000000000000",
@@ -63,6 +64,7 @@ describe("event handlers", () => {
     expect(piece?.creator).toBe("0xCreator");
     expect(piece?.owner).toBe("0xBuyer");
     expect((await repo.getListings()).length).toBe(1);
+    expect((await repo.getListings())[0].buyer).toBe("0xBuyer");
 
     const sales = await repo.getSalesByCreator("0xcreator");
     expect(sales.length).toBe(1);

@@ -22,7 +22,7 @@ STOREFRONT_ADDRESS=0x... START_BLOCK=0 npm run dev
 - `DATABASE_URL` — Postgres connection string (required)
 - `STOREFRONT_ADDRESS` — PlucoStorefront address (required)
 - `MARKETPLACE_ADDRESS` — PlucoMarketplace address (optional; enables marketplace listing/offer/sale indexing)
-- `REGISTRY_ADDRESS` — PlucoRegistry address (optional; `CollectionRegistered` discovers collections to watch)
+- `REGISTRY_ADDRESS` — PlucoRegistry address (optional; `CollectionRegistered` discovers collections to watch, and registry metadata/name/category changes are re-read via `get(collection)`)
 - `FACTORY_ADDRESS` — PlucoFactory address (optional; `CollectionCreated` discovers collections to watch)
 - `ATTESTATION_ADDRESS` — PlucoCreatorAttestation address (optional; creator claim events recorded in `contract_events`)
 - `COLLECTION_ADDRESSES` — extra ERC-721/ERC-1155 collection contracts to watch, comma-separated (optional)
@@ -60,11 +60,11 @@ curl http://localhost:8787/collections/0x00000000000000000000000000000000000000a
 - `GET /health` — `{ "ok": true, "lastIndexedBlock": "123" }` (`null` before the first poll; 500 when the database is unreachable)
 - `GET /pieces/:tokenId` — piece row, or 404 when unknown
 - `GET /sales?creator=0x...` — sales for a creator address (400 when `creator` is missing or not a 20-byte hex address)
-- `GET /listings` — reserved storefront ranges, excluding invalidated vouchers
+- `GET /listings` — reserved storefront ranges (including the voucher `buyer` from `RangeReserved`), excluding invalidated vouchers
 - `GET /market/listings` — active PlucoMarketplace listings
 - `GET /market/offers` — active PlucoMarketplace offers
 - `GET /market/sales` — latest marketplace sales (default 100) (`Sold` + `OfferAccepted`); fields the event does not carry (collection/tokenId/seller or bidder) are enriched from the indexed listing/offer when known, otherwise `null`
-- `GET /collections` — discovered/configured collections with their per-collection cursors
+- `GET /collections` — discovered/configured collections with their per-collection cursors, registry name/category and `metadataUri` (kept current by re-reading the registry on `CollectionMetadataUpdated`, since `setNameCategory` does not put the new name/category in the log)
 - `GET /collections/:address/tokens` — current owners for a collection's tokens
 - `GET /collections/:address/tokens/:tokenId` — current owner row, or 404 when unknown
 - `GET /collections/:address/balances` — non-zero ERC-1155 balances for a collection, ordered by tokenId then owner

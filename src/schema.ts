@@ -134,6 +134,7 @@ CREATE TABLE IF NOT EXISTS collections (
   creator TEXT,
   name TEXT,
   category TEXT,
+  metadata_uri TEXT,
   source TEXT NOT NULL,
   standard TEXT,
   active BOOLEAN NOT NULL DEFAULT TRUE,
@@ -142,6 +143,10 @@ CREATE TABLE IF NOT EXISTS collections (
 );
 
 ALTER TABLE collections ADD COLUMN IF NOT EXISTS standard TEXT;
+ALTER TABLE collections ADD COLUMN IF NOT EXISTS metadata_uri TEXT;
+-- ranges.buyer predates the RangeReserved buyer field (it was always
+-- stored, just never populated from the log); keep very old DBs migratable.
+ALTER TABLE ranges ADD COLUMN IF NOT EXISTS buyer TEXT;
 
 CREATE TABLE IF NOT EXISTS collection_transfers (
   id BIGSERIAL PRIMARY KEY,

@@ -12,7 +12,7 @@ import type { Repository } from "./types.js";
 
 // ---------------------------------------------------------- PlucoStorefront
 export const RANGE_RESERVED = parseAbiItem(
-  "event RangeReserved(uint256 indexed rangeId, bytes32 indexed voucherHash, address indexed creator, uint256 rangeStart, uint256 rangeEnd, uint256 price, uint64 expiresAt)",
+  "event RangeReserved(uint256 indexed rangeId, bytes32 indexed voucherHash, address indexed creator, address buyer, uint256 rangeStart, uint256 rangeEnd, uint256 price, uint64 expiresAt)",
 );
 export const VOUCHER_INVALIDATED = parseAbiItem("event VoucherInvalidated(bytes32 indexed voucherHash)");
 export const TRANSFER = parseAbiItem("event Transfer(address indexed from, address indexed to, uint256 indexed tokenId)");
@@ -120,6 +120,15 @@ export const COLLECTION_ARTIST_CHANGED = parseAbiItem(
   "event CollectionArtistChanged(address indexed collection, address indexed previousArtist, address indexed newArtist)",
 );
 export const REGISTRAR_SET = parseAbiItem("event RegistrarSet(address indexed registrar, bool authorized)");
+/**
+ * Registry `get(collection)` re-read. `setNameCategory` emits only
+ * CollectionMetadataUpdated(collection, metadataURI) — the new name/category
+ * are not in the log — so the poller re-reads the registry row to pick them
+ * up (also fills metadataURI on CollectionRegistered, which omits it).
+ */
+export const REGISTRY_GET = parseAbiItem(
+  "function get(address collection) view returns ((address collection, address artist, string name, string category, string metadataURI, uint64 registeredAt, bool active))",
+);
 
 export const REGISTRY_EVENTS = [
   COLLECTION_REGISTERED,
@@ -409,6 +418,74 @@ function decodeLogs(
   return decoded;
 }
 
+type RegistryCollection = NonNullable<Parameters<typeof applyLog>[1]["registryCollection"]>;
+
+/** Normalize a viem tuple return (named object or positional array); null for an unregistered/zero row. */
+function normalizeRegistryCollection(raw: unknown): RegistryCollection | null {
+  const row = raw as Record<string, unknown> | unknown[] | null;
+  if (!row || typeof row !== "object") return null;
+  const field = (name: string, index: number): unknown =>
+    Array.isArray(row) ? row[index] : (row as Record<string, unknown>)[name];
+  const collection = field("collection", 0);
+  if (typeof collection !== "string" || collection.toLowerCase() === ZERO_ADDRESS) return null;
+  const text = (value: unknown): string | null => (typeof value === "string" ? value : null);
+  return {
+    artist: text(field("artist", 1)),
+    name: text(field("name", 2)),
+    category: text(field("category", 3)),
+    metadataUri: text(field("metadataURI", 4)),
+  };
+}
+
+/**
+ * Attach a registry re-read to CollectionRegistered /
+ * CollectionMetadataUpdated logs. setNameCategory emits the latter with
+ * only the (unchanged) metadataURI, so name/category can only be picked
+ * up by reading `get(collection)` back; CollectionRegistered likewise
+ * omits metadataURI. Reads happen at the confirmed head (recent state,
+ * no archive node needed even when backfilling old chunks — the row's
+ * current values are the final ones, and every later metadata log in
+ * chain order re-reads again), falling back to latest if the RPC has
+ * pruned that block. A failed re-read throws before any log of the chunk
+ * is applied, so the cursor never advances past a stale name/category.
+ * Clients without readContract (unit fakes) skip enrichment; the real
+ * viem client always has it.
+ */
+async function enrichRegistryLogs(
+  client: IndexerClient,
+  config: IndexerConfig,
+  decoded: Array<Parameters<typeof applyLog>[1]>,
+  head: bigint,
+): Promise<void> {
+  if (!config.registryAddress) return;
+  const readContract = (client as { readContract?: unknown }).readContract;
+  if (typeof readContract !== "function") return;
+  const cache = new Map<string, RegistryCollection | null>();
+  for (const log of decoded) {
+    if (log.source !== "registry") continue;
+    if (log.eventName !== "CollectionRegistered" && log.eventName !== "CollectionMetadataUpdated") continue;
+    const collection = log.args.collection;
+    if (typeof collection !== "string" || !isAddress(collection, { strict: false })) continue;
+    const key = collection.toLowerCase();
+    if (!cache.has(key)) {
+      const params = {
+        address: config.registryAddress,
+        abi: [REGISTRY_GET],
+        functionName: "get",
+        args: [collection as `0x${string}`],
+      };
+      let raw: unknown;
+      try {
+        raw = await (readContract as (p: unknown) => Promise<unknown>).call(client, { ...params, blockNumber: head });
+      } catch {
+        raw = await (readContract as (p: unknown) => Promise<unknown>).call(client, params);
+      }
+      cache.set(key, normalizeRegistryCollection(raw));
+    }
+    log.registryCollection = cache.get(key) ?? null;
+  }
+}
+
 function sortDecoded(decoded: Array<Parameters<typeof applyLog>[1]>): void {
   decoded.sort((a, b) => {
     const byBlock = Number((a.blockNumber ?? 0n) - (b.blockNumber ?? 0n));
@@ -528,6 +605,7 @@ export async function pollOnce(
       // Apply in chain order across contracts (logIndex is global per
       // block), so e.g. Listed lands before its Sold in the same chunk.
       sortDecoded(decoded);
+      await enrichRegistryLogs(client, config, decoded, head);
       for (const log of decoded) await applyLog(repo, log);
 
       await repo.setCursor(to);

@@ -61,6 +61,20 @@ describe.skipIf(!databaseUrl)("PgRepository", () => {
     expect((await repo.getPiece("1"))?.creator).toBe("0xcreator");
     expect((await repo.getSalesByCreator("0xCREATOR")).length).toBe(1);
     expect((await repo.getListings()).length).toBe(1);
+    // RangeReserved buyer (core 9a7c378): replay backfills the null buyer.
+    await repo.upsertRange({
+      rangeId: "1",
+      voucherHash: "0x" + "aa".repeat(32),
+      creator: "0xcreator",
+      buyer: "0xbuyer",
+      rangeStart: "1",
+      rangeEnd: "2",
+      price: "100",
+      expiresAt: "2000",
+      blockNumber: "10",
+      txHash: "0xrange",
+    });
+    expect((await repo.getListings())[0].buyer).toBe("0xbuyer");
   });
 
   it("persists marketplace listings, offers, sales and contract events", async () => {
@@ -206,6 +220,15 @@ describe.skipIf(!databaseUrl)("PgRepository", () => {
     await repo.ensureCollection({ address: collection, creator: "0xbob", name: null, category: null, source: "registry", discoveredBlock: "72", startBlock: "70", updateCreator: true });
     const row = (await repo.getCollections()).find((c) => c.address === collection);
     expect(row).toMatchObject({ creator: "0xbob", source: "registry", name: "S" });
+
+    // setNameCategory re-read (core 9a7c378): updateMetadata overwrites
+    // name/category (empty category included) and metadata_uri.
+    await repo.ensureCollection({
+      address: collection, creator: "0xbob", name: "Renamed", category: "", metadataUri: "ipfs://meta",
+      source: "registry", discoveredBlock: "73", startBlock: "70", updateMetadata: true,
+    });
+    const renamed = (await repo.getCollections()).find((c) => c.address === collection);
+    expect(renamed).toMatchObject({ name: "Renamed", category: "", metadataUri: "ipfs://meta" });
 
     // Migration is idempotent under repeat calls.
     await repo.migrate();
