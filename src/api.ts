@@ -7,7 +7,16 @@ const MAX_LIMIT = 1000;
 export interface ApiOptions {
   /** CORS origin for browser callers; "*" by default, null disables CORS. */
   corsOrigin?: string | null;
+  /**
+   * Per-client-IP fixed-window request cap per minute (default 600;
+   * 0 disables). /health and OPTIONS preflight are exempt so host
+   * liveness pings never trip it. The socket address is used, never
+   * X-Forwarded-For, which any caller can spoof.
+   */
+  rateLimitPerMinute?: number;
 }
+
+const MAX_UINT256 = (1n << 256n) - 1n;
 
 function corsHeaders(corsOrigin: string | null): Record<string, string> {
   if (corsOrigin === null) return {};
@@ -52,6 +61,27 @@ function parsePage(url: URL, defaultLimit: number): PageOptions | null {
 
 export function createApi(repo: Repository, options: ApiOptions = {}) {
   const corsOrigin = options.corsOrigin === undefined ? "*" : options.corsOrigin;
+  const rateLimit = options.rateLimitPerMinute ?? 600;
+  if (!Number.isSafeInteger(rateLimit) || rateLimit < 0) {
+    throw new Error("Invalid rateLimitPerMinute: expected a non-negative integer (0 disables)");
+  }
+  const windows = new Map<string, { windowStart: number; count: number }>();
+  const rateLimited = (req: IncomingMessage): number | null => {
+    if (rateLimit === 0) return null;
+    const now = Date.now();
+    const ip = req.socket.remoteAddress ?? "unknown";
+    // Prune expired windows so the map cannot grow without bound.
+    if (windows.size > 10_000) {
+      for (const [key, w] of windows) if (now - w.windowStart >= 60_000) windows.delete(key);
+    }
+    const current = windows.get(ip);
+    if (!current || now - current.windowStart >= 60_000) {
+      windows.set(ip, { windowStart: now, count: 1 });
+      return null;
+    }
+    current.count += 1;
+    return current.count > rateLimit ? Math.max(1, Math.ceil((current.windowStart + 60_000 - now) / 1000)) : null;
+  };
   const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     try {
       const url = new URL(req.url ?? "/", "http://localhost");
@@ -72,6 +102,13 @@ export function createApi(repo: Repository, options: ApiOptions = {}) {
         res.end();
         return;
       }
+      if (url.pathname !== "/health") {
+        const retryAfter = rateLimited(req);
+        if (retryAfter !== null) {
+          sendJson(req, res, 429, { error: "rate limit exceeded" }, corsOrigin, { "retry-after": String(retryAfter) });
+          return;
+        }
+      }
       if (req.method !== "GET" && req.method !== "HEAD") {
         sendJson(req, res, 405, { error: "method not allowed" }, corsOrigin, { allow: "GET, HEAD, OPTIONS" });
         return;
@@ -82,7 +119,15 @@ export function createApi(repo: Repository, options: ApiOptions = {}) {
         return parsed;
       };
       // Canonical token id (no leading zeros) so every repository agrees.
-      const tokenId = (raw: string) => BigInt(raw).toString();
+      // Ids above uint256 cannot exist on-chain; reject instead of sending
+      // an unbounded digit string to Postgres.
+      const tokenId = (raw: string): string | null => {
+        if (raw.length > 78 || BigInt(raw) > MAX_UINT256) {
+          sendJson(req, res, 400, { error: "tokenId exceeds uint256" }, corsOrigin);
+          return null;
+        }
+        return BigInt(raw).toString();
+      };
 
       if (url.pathname === "/health") {
         // Includes the indexed cursor so a stalled indexer is visible, and
@@ -93,7 +138,9 @@ export function createApi(repo: Repository, options: ApiOptions = {}) {
       }
       const pieceMatch = url.pathname.match(/^\/pieces\/(\d+)$/);
       if (pieceMatch) {
-        const piece = await repo.getPiece(tokenId(pieceMatch[1]));
+        const id = tokenId(pieceMatch[1]);
+        if (id === null) return;
+        const piece = await repo.getPiece(id);
         if (!piece) {
           sendJson(req, res, 404, { error: "piece not found" }, corsOrigin);
           return;
@@ -128,7 +175,9 @@ export function createApi(repo: Repository, options: ApiOptions = {}) {
       }
       const collectionTokenMatch = url.pathname.match(/^\/collections\/(0x[0-9a-fA-F]{40})\/tokens\/(\d+)$/);
       if (collectionTokenMatch) {
-        const token = await repo.getCollectionToken(collectionTokenMatch[1], tokenId(collectionTokenMatch[2]));
+        const id = tokenId(collectionTokenMatch[2]);
+        if (id === null) return;
+        const token = await repo.getCollectionToken(collectionTokenMatch[1], id);
         if (!token) {
           sendJson(req, res, 404, { error: "collection token not found" }, corsOrigin);
           return;
@@ -144,9 +193,11 @@ export function createApi(repo: Repository, options: ApiOptions = {}) {
       }
       const tokenBalancesMatch = url.pathname.match(/^\/collections\/(0x[0-9a-fA-F]{40})\/tokens\/(\d+)\/balances$/);
       if (tokenBalancesMatch) {
+        const id = tokenId(tokenBalancesMatch[2]);
+        if (id === null) return;
         const parsed = page();
         if (parsed) {
-          sendJson(req, res, 200, await repo.getCollection1155Balances(tokenBalancesMatch[1], tokenId(tokenBalancesMatch[2]), parsed), corsOrigin);
+          sendJson(req, res, 200, await repo.getCollection1155Balances(tokenBalancesMatch[1], id, parsed), corsOrigin);
         }
         return;
       }
@@ -154,7 +205,9 @@ export function createApi(repo: Repository, options: ApiOptions = {}) {
         /^\/collections\/(0x[0-9a-fA-F]{40})\/tokens\/(\d+)\/balances\/(0x[0-9a-fA-F]{40})$/,
       );
       if (ownerBalanceMatch) {
-        const balance = await repo.getCollection1155Balance(ownerBalanceMatch[1], tokenId(ownerBalanceMatch[2]), ownerBalanceMatch[3]);
+        const id = tokenId(ownerBalanceMatch[2]);
+        if (id === null) return;
+        const balance = await repo.getCollection1155Balance(ownerBalanceMatch[1], id, ownerBalanceMatch[3]);
         if (!balance) {
           sendJson(req, res, 404, { error: "collection balance not found" }, corsOrigin);
           return;

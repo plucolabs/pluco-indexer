@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.6.1
+
+- Aligned to pluco-core 8de1554 (deploy-readiness comb): no event signature changed, so coverage is unchanged and drift tests still pass.
+- Read API rate limiting: per-client-IP fixed window (`API_RATE_LIMIT_PER_MIN`, default 600, `0` disables; `/health` and `OPTIONS` exempt), excess returns `429` with `Retry-After`. Token ids above uint256 return `400` instead of reaching Postgres.
+- Cursor is forward-only in both repositories: an overlapping slower `RUN_ONCE` run finishing late can no longer rewind `last_indexed_block` and force a re-index.
+- Voucher invalidation tombstones (`invalidated_vouchers`): a `VoucherInvalidated` seen before its `RangeReserved` (partial start / out-of-order replay) still invalidates the range when it is indexed later.
+- Factory-created collections backfill transfers from their creation block instead of `START_BLOCK` (they cannot have earlier transfers); registry/marketplace discoveries keep `START_BLOCK`. Configured collections are only ensured when missing, removing a database write from every poll. Confirmations beyond head with a null-cursor collection no longer issue an invalid `getLogs` range.
+- In-memory repository pagination parity with Postgres for market sales, collection tokens and ERC-1155 balances (previously ignored `limit`/`offset`).
+- Config validation: hostless `DATABASE_URL` rejected (pg would silently default to localhost), `START_BLOCK` capped at 1,000,000,000, `COLLECTION_ADDRESSES` capped at 1000, credentialed `CORS_ORIGIN` rejected.
+- Schema: `invalidated_vouchers` table, composite market-sales ordering index, partial active-ranges index, collections discovery-order index. API listen failure now exits the process so the host restarts it instead of polling with no API.
+
 ## 0.6.0
 
 - Free-host deploy prep (`docs/DEPLOY-FREE.md`): honest verdict that Cloudflare Workers Free (10 ms CPU, 50 subrequests per invocation) and D1 (SQLite) cannot run this Postgres poller, and the genuinely free architecture that fits — Neon Free Postgres (no card, 1 GB, 100 CU-hours/month) with a 15-minute scheduled run, including the cadence math (continuous polling keeps Neon compute awake ~182 CU-hours/month and gets suspended mid-month; 15-minute runs fit) and production environment (`START_BLOCK` at the deployment block, `CONFIRMATIONS=12`). Deploy itself still needs the unified contracts deployed on Base plus provider sign-ins for the database/host secrets.

@@ -428,9 +428,16 @@ async function pollCollections(
   config: IndexerConfig,
   head: bigint,
 ): Promise<void> {
+  if (head < 0n) return; // confirmations beyond head: nothing is confirmed yet
   const known = knownAddresses(config);
+  // Only write rows that are missing: re-ensuring every configured
+  // collection on every poll is a database write per poll that also
+  // keeps scale-to-zero Postgres awake for nothing.
+  const existing = new Set(
+    (config.collectionAddresses?.length ? await repo.getCollections() : []).map((c) => c.address.toLowerCase()),
+  );
   for (const address of config.collectionAddresses ?? []) {
-    if (known.has(address.toLowerCase())) continue;
+    if (known.has(address.toLowerCase()) || existing.has(address.toLowerCase())) continue;
     await repo.ensureCollection({
       address,
       creator: null,
@@ -444,7 +451,9 @@ async function pollCollections(
 
   for (;;) {
     const pending = (await repo.getCollections()).filter(
-      (c) => !known.has(c.address.toLowerCase()) && (c.lastIndexedBlock === null || BigInt(c.lastIndexedBlock) < head),
+      (c) =>
+        !known.has(c.address.toLowerCase()) &&
+        (c.lastIndexedBlock === null ? config.startBlock <= head : BigInt(c.lastIndexedBlock) < head),
     );
     if (pending.length === 0) return;
     const cursorOf = (c: (typeof pending)[number]) =>

@@ -41,10 +41,12 @@ if (config.runOnce) {
   process.exit(0);
 }
 
-const api = createApi(repo, { corsOrigin: config.corsOrigin });
+const api = createApi(repo, { corsOrigin: config.corsOrigin, rateLimitPerMinute: config.apiRateLimitPerMinute });
 api.on("error", (error) => {
+  // A listen failure (port taken) must fail the process so the host
+  // restarts/alerts, not leave a poller running with no API.
   console.error("api server error", error);
-  process.exitCode = 1;
+  process.exit(1);
 });
 api.listen(config.port, () => {
   console.log(

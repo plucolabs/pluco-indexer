@@ -75,16 +75,20 @@ export class PgRepository implements Repository {
   }
 
   async setCursor(block: bigint): Promise<void> {
+    // Forward-only: an overlapping slower run finishing late must not
+    // rewind the cursor and force a needless (RPC-burning) re-index.
     await this.pool.query(
-      "INSERT INTO sync_state (key, value) VALUES ('last_indexed_block', $1) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+      `INSERT INTO sync_state (key, value) VALUES ('last_indexed_block', $1)
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+       WHERE sync_state.value::numeric < EXCLUDED.value::numeric`,
       [block.toString()],
     );
   }
 
   async upsertRange(range: RangeRecord): Promise<void> {
     await this.pool.query(
-      `INSERT INTO ranges (range_id, voucher_hash, creator, buyer, range_start, range_end, price, expires_at, block_number, tx_hash)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+      `INSERT INTO ranges (range_id, voucher_hash, creator, buyer, range_start, range_end, price, expires_at, invalidated, block_number, tx_hash)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8, EXISTS (SELECT 1 FROM invalidated_vouchers WHERE voucher_hash = $2),$9,$10)
        ON CONFLICT DO NOTHING`,
       [
         range.rangeId,
@@ -102,6 +106,10 @@ export class PgRepository implements Repository {
   }
 
   async invalidateVoucher(voucherHash: string): Promise<void> {
+    await this.pool.query(
+      "INSERT INTO invalidated_vouchers (voucher_hash) VALUES ($1) ON CONFLICT DO NOTHING",
+      [voucherHash],
+    );
     await this.pool.query("UPDATE ranges SET invalidated = TRUE WHERE voucher_hash = $1", [voucherHash]);
   }
 
@@ -679,6 +687,7 @@ export class InMemoryRepository implements Repository {
   collection1155Transfers: Collection1155TransferRecord[] = [];
   collection1155Balances = new Map<string, Collection1155Balance>();
   cursor: bigint | null = null;
+  invalidatedVouchers = new Set<string>();
   private pieceMarkers = new Map<string, { block: bigint; logIndex: number }>();
 
   async migrate(): Promise<void> {}
@@ -688,14 +697,17 @@ export class InMemoryRepository implements Repository {
   }
 
   async setCursor(block: bigint): Promise<void> {
-    this.cursor = block;
+    if (this.cursor === null || block > this.cursor) this.cursor = block;
   }
 
   async upsertRange(range: RangeRecord): Promise<void> {
-    if (!this.ranges.has(range.rangeId)) this.ranges.set(range.rangeId, { ...range, invalidated: false });
+    if (!this.ranges.has(range.rangeId)) {
+      this.ranges.set(range.rangeId, { ...range, invalidated: this.invalidatedVouchers.has(range.voucherHash) });
+    }
   }
 
   async invalidateVoucher(voucherHash: string): Promise<void> {
+    this.invalidatedVouchers.add(voucherHash);
     for (const range of this.ranges.values()) {
       if (range.voucherHash === voucherHash) range.invalidated = true;
     }
@@ -879,9 +891,11 @@ export class InMemoryRepository implements Repository {
   }
 
   async getMarketSales(page?: PageOptions): Promise<MarketSaleRecord[]> {
-    return [...this.marketSales]
-      .sort((a, b) => Number(BigInt(b.blockNumber) - BigInt(a.blockNumber)) || b.logIndex - a.logIndex)
-      .slice(0, 100);
+    return slicePage(
+      [...this.marketSales].sort((a, b) => Number(BigInt(b.blockNumber) - BigInt(a.blockNumber)) || b.logIndex - a.logIndex),
+      page,
+      100,
+    );
   }
 
 
@@ -984,9 +998,12 @@ export class InMemoryRepository implements Repository {
 
   async getCollectionTokens(collection: string, page?: PageOptions): Promise<CollectionToken[]> {
     const lower = collection.toLowerCase();
-    return [...this.collectionTokens.values()]
-      .filter((t) => t.collection === lower)
-      .sort((a, b) => (BigInt(a.tokenId) > BigInt(b.tokenId) ? 1 : -1));
+    return slicePage(
+      [...this.collectionTokens.values()]
+        .filter((t) => t.collection === lower)
+        .sort((a, b) => (BigInt(a.tokenId) > BigInt(b.tokenId) ? 1 : -1)),
+      page,
+    );
   }
 
   async recordCollection1155Transfer(transfer: Collection1155TransferRecord): Promise<void> {
@@ -1081,8 +1098,11 @@ export class InMemoryRepository implements Repository {
 
   async getCollection1155Balances(collection: string, tokenId?: string, page?: PageOptions): Promise<Collection1155Balance[]> {
     const lower = collection.toLowerCase();
-    return [...this.collection1155Balances.values()]
-      .filter((b) => b.collection === lower && b.balance !== "0" && (tokenId === undefined || b.tokenId === tokenId))
-      .sort((a, b) => (BigInt(a.tokenId) > BigInt(b.tokenId) ? 1 : BigInt(a.tokenId) < BigInt(b.tokenId) ? -1 : a.owner.localeCompare(b.owner)));
+    return slicePage(
+      [...this.collection1155Balances.values()]
+        .filter((b) => b.collection === lower && b.balance !== "0" && (tokenId === undefined || b.tokenId === tokenId))
+        .sort((a, b) => (BigInt(a.tokenId) > BigInt(b.tokenId) ? 1 : BigInt(a.tokenId) < BigInt(b.tokenId) ? -1 : a.owner.localeCompare(b.owner))),
+      page,
+    );
   }
 }

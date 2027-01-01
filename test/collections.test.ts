@@ -86,7 +86,7 @@ describe("collection Transfer watching", () => {
     expect(repo.collectionTransfers).toHaveLength(3);
   });
 
-  it("discovers via factory and marketplace listing, batches shared cursors", async () => {
+  it("discovers via factory (from creation block) and marketplace listing (from START_BLOCK)", async () => {
     const repo = new InMemoryRepository();
     let batched: unknown = null;
     const client = {
@@ -106,12 +106,12 @@ describe("collection Transfer watching", () => {
             blockNumber: 7n, transactionHash: "0xl", logIndex: 0, address: MARKETPLACE,
           }];
         }
-        if (Array.isArray(params.address)) {
-          batched = params.address;
-          return [
-            transferLog(COLLECTION, ZERO, ALICE, 1n, 6n, "0xa"),
-            transferLog(COLLECTION2, ALICE, BOB, 7n, 9n, "0xb"),
-          ];
+        if (params.address === COLLECTION) {
+          batched = params.fromBlock;
+          return [transferLog(COLLECTION, ZERO, ALICE, 1n, 6n, "0xa")];
+        }
+        if (params.address === COLLECTION2) {
+          return [transferLog(COLLECTION2, ALICE, BOB, 7n, 9n, "0xb")];
         }
         return [];
       },
@@ -126,7 +126,7 @@ describe("collection Transfer watching", () => {
       chunkSize: 100n,
     });
 
-    expect(batched).toEqual([COLLECTION, COLLECTION2]);
+    expect(batched).toBe(6n); // factory collection scanned from its creation block, not START_BLOCK 5
     expect((await repo.getCollections()).map((c) => c.source).sort()).toEqual(["factory", "marketplace"]);
     expect((await repo.getCollectionToken(COLLECTION2, "7"))?.owner).toBe(BOB);
   });

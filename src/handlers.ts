@@ -104,7 +104,11 @@ export async function applyLog(repo: Repository, log: DecodedLog): Promise<void>
       category: opt(category),
       source,
       discoveredBlock: blockNumber,
-      startBlock: collectionStart,
+      // A factory-created collection cannot have transfers before its
+      // creation block, so backfilling it from START_BLOCK only burns
+      // RPC chunks. Registry/marketplace discoveries may pre-date their
+      // discovery, so they keep the operator start block.
+      startBlock: source === "factory" ? blockNumber : collectionStart,
       updateCreator,
     });
   };

@@ -91,6 +91,7 @@ real free-tier trade; anything faster needs a paid database or host.
 | `POLL_MS` | `900000` in serve mode on free Postgres (see cadence math) |
 | `PG_POOL_MAX` | `5` |
 | `CORS_ORIGIN` | the pluco site origin, or `*` |
+| `API_RATE_LIMIT_PER_MIN` | default `600` (per IP; protects the free database from read floods) |
 | `PORT` | whatever the host assigns (serve mode) |
 | `BASE_RPC_URL` | default public Base RPC, or a free-tier RPC URL if rate limits bite |
 | `CHUNK_SIZE` | default `2000`; raise only if the RPC allows larger `getLogs` ranges |

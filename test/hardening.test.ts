@@ -263,3 +263,120 @@ describe("adversarial comb regressions", () => {
     }
   });
 });
+
+describe("0.6.1 comb regressions", () => {
+  it("cursor never rewinds and invalidation before reservation still invalidates", async () => {
+    const repo = new InMemoryRepository();
+    await repo.setCursor(50n);
+    await repo.setCursor(40n);
+    expect(await repo.getCursor()).toBe(50n);
+    await applyLog(repo, {
+      eventName: "VoucherInvalidated", args: { voucherHash: "0x" + "ab".repeat(32) },
+      blockNumber: 10n, transactionHash: "0xi", logIndex: 0, source: "storefront",
+    });
+    await applyLog(repo, {
+      eventName: "RangeReserved",
+      args: { rangeId: 1n, voucherHash: "0x" + "ab".repeat(32), creator: ALICE, rangeStart: 1n, rangeEnd: 2n, price: 5n, expiresAt: 99n },
+      blockNumber: 9n, transactionHash: "0xr", logIndex: 0, source: "storefront",
+    });
+    expect(await repo.getListings({ excludeInvalidated: true })).toEqual([]);
+    expect((await repo.getListings())[0].invalidated).toBe(true);
+  });
+
+  it("in-memory pagination matches Postgres for market sales, tokens and balances", async () => {
+    const repo = new InMemoryRepository();
+    for (const id of ["1", "2", "3"]) {
+      await repo.recordMarketSale({
+        kind: "sold", listingId: id, offerId: null, collection: COLLECTION, tokenId: id,
+        seller: ALICE, buyer: BOB, price: "1", royalty: "0", fee: "0", paymentToken: ZERO,
+        blockNumber: id, txHash: "0xs" + id, logIndex: 0,
+      });
+      await repo.recordCollectionTransfer({
+        collection: COLLECTION, tokenId: id, from: ZERO, to: ALICE,
+        blockNumber: "5", txHash: "0xt" + id, logIndex: Number(id),
+      });
+      await repo.recordCollection1155Transfer({
+        collection: COLLECTION, operator: ALICE, tokenId: id, from: ZERO, to: ALICE, value: "1",
+        blockNumber: "5", txHash: "0xb" + id, logIndex: Number(id), batchIndex: 0,
+      });
+    }
+    expect((await repo.getMarketSales({ limit: 1, offset: 1 })).map((s) => s.listingId)).toEqual(["2"]);
+    expect((await repo.getCollectionTokens(COLLECTION, { limit: 1, offset: 2 })).map((t) => t.tokenId)).toEqual(["3"]);
+    expect((await repo.getCollection1155Balances(COLLECTION, undefined, { limit: 2 })).map((b) => b.tokenId)).toEqual(["1", "2"]);
+  });
+
+  it("factory collections backfill from creation, registry from START_BLOCK", async () => {
+    const repo = new InMemoryRepository();
+    await applyLog(repo, {
+      eventName: "CollectionCreated", args: { collection: COLLECTION, creator: ALICE, name: "S", symbol: "S" },
+      blockNumber: 900n, transactionHash: "0xf", logIndex: 0, source: "factory", startBlock: 5n,
+    });
+    expect((await repo.getCollections())[0].lastIndexedBlock).toBe("899");
+  });
+
+  it("confirmations beyond head with a null-cursor collection indexes nothing, no invalid getLogs", async () => {
+    const repo = new InMemoryRepository();
+    await repo.ensureCollection({ address: COLLECTION, creator: null, name: null, category: null, source: "config", discoveredBlock: "0", startBlock: "0" });
+    repo.collections.get(COLLECTION)!.lastIndexedBlock = null;
+    let called = false;
+    const client = { getBlockNumber: async () => 3n, getLogs: async () => { called = true; return []; } } as never;
+    await pollOnce(repo, client, {
+      rpcUrl: "http://127.0.0.1:8545", storefrontAddress: STOREFRONT,
+      collectionAddresses: [COLLECTION], startBlock: 0n, chunkSize: 10n, confirmations: 5n,
+    });
+    expect(called).toBe(false);
+  });
+
+  it("configured collections are not re-ensured (DB write) on every poll", async () => {
+    const repo = new InMemoryRepository();
+    let ensures = 0;
+    const original = repo.ensureCollection.bind(repo);
+    repo.ensureCollection = async (c) => { ensures += 1; return original(c); };
+    const client = { getBlockNumber: async () => 10n, getLogs: async () => [] } as never;
+    const config = {
+      rpcUrl: "http://127.0.0.1:8545", storefrontAddress: STOREFRONT,
+      collectionAddresses: [COLLECTION], startBlock: 5n, chunkSize: 100n,
+    };
+    await pollOnce(repo, client, config);
+    await pollOnce(repo, client, config);
+    expect(ensures).toBe(1);
+  });
+
+  it("config rejects hostless DATABASE_URL, huge START_BLOCK, credentialed CORS; parses rate limit", () => {
+    const env = { DATABASE_URL: "postgres://localhost:5432/pluco", STOREFRONT_ADDRESS: STOREFRONT };
+    expect(() => parseConfig({ ...env, DATABASE_URL: "postgres://" })).toThrow(/DATABASE_URL/);
+    expect(() => parseConfig({ ...env, START_BLOCK: "99999999999" })).toThrow(/START_BLOCK/);
+    expect(() => parseConfig({ ...env, CORS_ORIGIN: "https://user:secret@pluco.example" })).toThrow(/CORS_ORIGIN/);
+    expect(() => parseConfig({ ...env, API_RATE_LIMIT_PER_MIN: "-1" })).toThrow(/API_RATE_LIMIT_PER_MIN/);
+    expect(parseConfig(env).apiRateLimitPerMinute).toBe(600);
+    expect(parseConfig({ ...env, API_RATE_LIMIT_PER_MIN: "0" }).apiRateLimitPerMinute).toBe(0);
+  });
+
+  it("API rate-limits per IP with 429 + Retry-After, health exempt, uint256 bound enforced", async () => {
+    const repo = new InMemoryRepository();
+    const server = createApi(repo, { rateLimitPerMinute: 2 });
+    await new Promise<void>((resolve) => server.listen(0, resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("no port");
+    const base = `http://127.0.0.1:${address.port}`;
+    try {
+      expect((await fetch(`${base}/listings`)).status).toBe(200);
+      expect((await fetch(`${base}/listings`)).status).toBe(200);
+      const limited = await fetch(`${base}/listings`);
+      expect(limited.status).toBe(429);
+      expect(Number(limited.headers.get("retry-after"))).toBeGreaterThan(0);
+      expect((await fetch(`${base}/health`)).status).toBe(200);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+    const { server: server2, base: base2 } = await serve(new InMemoryRepository());
+    try {
+      expect((await fetch(`${base2}/pieces/${"9".repeat(79)}`)).status).toBe(400);
+      expect((await fetch(`${base2}/pieces/${(1n << 256n).toString()}`)).status).toBe(400);
+      expect((await fetch(`${base2}/pieces/${((1n << 256n) - 1n).toString()}`)).status).toBe(404);
+    } finally {
+      await new Promise<void>((resolve) => server2.close(() => resolve()));
+    }
+    expect(() => createApi(repo, { rateLimitPerMinute: -1 })).toThrow(/rateLimitPerMinute/);
+  });
+});

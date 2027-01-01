@@ -32,6 +32,7 @@ services:
       POLL_MS: ${POLL_MS:-4000}
       PG_POOL_MAX: ${PG_POOL_MAX:-10}
       CORS_ORIGIN: ${CORS_ORIGIN:-*}
+      API_RATE_LIMIT_PER_MIN: ${API_RATE_LIMIT_PER_MIN:-600}
       PORT: 8787
     ports:
       - "8787:8787"

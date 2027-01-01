@@ -119,7 +119,14 @@ CREATE INDEX IF NOT EXISTS idx_market_listings_active ON market_listings (active
 CREATE INDEX IF NOT EXISTS idx_market_listings_collection ON market_listings (collection, token_id);
 CREATE INDEX IF NOT EXISTS idx_market_offers_status ON market_offers (status, offer_id DESC);
 CREATE INDEX IF NOT EXISTS idx_market_offers_collection ON market_offers (collection, token_id);
-CREATE INDEX IF NOT EXISTS idx_market_sales_block ON market_sales (block_number DESC);
+CREATE INDEX IF NOT EXISTS idx_market_sales_block ON market_sales (block_number DESC, log_index DESC);
+CREATE INDEX IF NOT EXISTS idx_ranges_active ON ranges (range_id DESC) WHERE NOT invalidated;
+-- Tombstones so a VoucherInvalidated seen before its RangeReserved
+-- (partial start / out-of-order replay) still invalidates the range
+-- when the reservation is indexed later.
+CREATE TABLE IF NOT EXISTS invalidated_vouchers (
+  voucher_hash TEXT PRIMARY KEY
+);
 CREATE INDEX IF NOT EXISTS idx_contract_events_name ON contract_events (source, event_name, block_number DESC);
 
 CREATE TABLE IF NOT EXISTS collections (
@@ -159,6 +166,7 @@ CREATE TABLE IF NOT EXISTS collection_tokens (
 );
 
 CREATE INDEX IF NOT EXISTS idx_collections_cursor ON collections (last_indexed_block);
+CREATE INDEX IF NOT EXISTS idx_collections_discovered ON collections (discovered_block, address);
 CREATE INDEX IF NOT EXISTS idx_collection_transfers_token ON collection_transfers (collection, token_id, block_number DESC, log_index DESC);
 CREATE INDEX IF NOT EXISTS idx_collection_tokens_owner ON collection_tokens (owner);
 

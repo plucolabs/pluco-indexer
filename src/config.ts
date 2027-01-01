@@ -11,6 +11,8 @@ export interface ServiceConfig extends IndexerConfig {
   pgPoolMax: number;
   /** CORS origin for the public read API; "*" by default, null disables CORS. */
   corsOrigin: string | null;
+  /** Per-IP read-API requests per minute (default 600; 0 disables). */
+  apiRateLimitPerMinute: number;
 }
 
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
@@ -40,6 +42,16 @@ function parsePositiveIntEnv(env: Record<string, string | undefined>, name: stri
   return value;
 }
 
+function parseNonNegativeIntEnv(env: Record<string, string | undefined>, name: string, fallback: string, max: number): number {
+  const raw = envValue(env, name) ?? fallback;
+  if (!/^\d+$/.test(raw)) throw new Error(`${name} must be a non-negative integer up to ${max}, got ${JSON.stringify(raw)}`);
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value > max) {
+    throw new Error(`${name} must be a non-negative integer up to ${max}, got ${JSON.stringify(raw)}`);
+  }
+  return value;
+}
+
 function parseBooleanEnv(env: Record<string, string | undefined>, name: string): boolean {
   const raw = envValue(env, name);
   if (raw === undefined) return false;
@@ -59,7 +71,7 @@ function parseCorsOriginEnv(env: Record<string, string | undefined>): string | n
   } catch {
     throw new Error(`CORS_ORIGIN must be "*", "none" or an http(s) origin, got ${JSON.stringify(raw)}`);
   }
-  if ((url.protocol !== "http:" && url.protocol !== "https:") || url.pathname !== "/" || url.search || url.hash) {
+  if ((url.protocol !== "http:" && url.protocol !== "https:") || url.pathname !== "/" || url.search || url.hash || url.username || url.password) {
     throw new Error(`CORS_ORIGIN must be "*", "none" or an http(s) origin, got ${JSON.stringify(raw)}`);
   }
   return url.origin;
@@ -88,6 +100,18 @@ export function parseConfig(env: Record<string, string | undefined> = process.en
   if (!databaseUrl) throw new Error("DATABASE_URL is required");
   if (!/^postgres(ql)?:\/\//.test(databaseUrl)) {
     throw new Error("DATABASE_URL must be a postgres:// or postgresql:// connection string");
+  }
+
+  let database: URL;
+  try {
+    database = new URL(databaseUrl);
+  } catch {
+    throw new Error("DATABASE_URL must be a valid postgres:// URL with a host");
+  }
+  // pg silently defaults a hostless URL to localhost; fail loudly instead
+  // of indexing into whatever Postgres happens to be local.
+  if (!database.hostname) {
+    throw new Error("DATABASE_URL must include a host, e.g. postgres://host:5432/dbname");
   }
 
   const rpcUrl = envValue(env, "BASE_RPC_URL") ?? "https://mainnet.base.org";
@@ -124,9 +148,13 @@ export function parseConfig(env: Record<string, string | undefined> = process.en
     coreAddresses.set(value.toLowerCase(), name);
   }
 
+  const rawCollections = (envValue(env, "COLLECTION_ADDRESSES") ?? "").split(",").map((v) => v.trim()).filter(Boolean);
+  if (rawCollections.length > 1000) {
+    throw new Error(`COLLECTION_ADDRESSES must list at most 1000 addresses, got ${rawCollections.length}`);
+  }
   const seenCollections = new Set<string>();
   const collectionAddresses: `0x${string}`[] = [];
-  for (const a of (envValue(env, "COLLECTION_ADDRESSES") ?? "").split(",").map((v) => v.trim()).filter(Boolean)) {
+  for (const a of rawCollections) {
     if (!isAddress(a, { strict: false })) {
       throw new Error(`COLLECTION_ADDRESSES must be comma-separated 20-byte hex addresses, got ${JSON.stringify(a)}`);
     }
@@ -151,7 +179,9 @@ export function parseConfig(env: Record<string, string | undefined> = process.en
     attestationAddress,
     collectionAddresses,
     confirmations: parseBigIntEnv(env, "CONFIRMATIONS", "0", 1_000_000n),
-    startBlock: parseBigIntEnv(env, "START_BLOCK", "0"),
+    // Capped so a typo'd extra digit fails at startup instead of silently
+    // indexing nothing forever (Base head is tens of millions).
+    startBlock: parseBigIntEnv(env, "START_BLOCK", "0", 1_000_000_000n),
     chunkSize,
     databaseUrl,
     port: parsePositiveIntEnv(env, "PORT", "8787", 65535),
@@ -161,5 +191,6 @@ export function parseConfig(env: Record<string, string | undefined> = process.en
     runOnce: parseBooleanEnv(env, "RUN_ONCE"),
     pgPoolMax: parsePositiveIntEnv(env, "PG_POOL_MAX", "10", 50),
     corsOrigin: parseCorsOriginEnv(env),
+    apiRateLimitPerMinute: parseNonNegativeIntEnv(env, "API_RATE_LIMIT_PER_MIN", "600", 100_000),
   };
 }

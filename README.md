@@ -35,6 +35,7 @@ STOREFRONT_ADDRESS=0x... START_BLOCK=0 npm run dev
 - `RUN_ONCE` — `1` indexes to head once and exits instead of serving the API/poll loop (scheduled-job hosts; cursors make runs resumable)
 - `PG_POOL_MAX` — Postgres pool size (default `10`; keep small, e.g. `5`, on free/serverless Postgres)
 - `CORS_ORIGIN` — read-API CORS origin: `*` (default), `none`, or one http(s) origin
+- `API_RATE_LIMIT_PER_MIN` — per-IP read-API requests per minute (default `600`, `0` disables; `/health` and preflight exempt, excess returns `429` with `Retry-After`)
 
 ## Deploying free
 
@@ -70,7 +71,7 @@ curl http://localhost:8787/collections/0x00000000000000000000000000000000000000a
 - `GET /collections/:address/tokens/:tokenId/balances` — non-zero ERC-1155 holders of one token
 - `GET /collections/:address/tokens/:tokenId/balances/:owner` — one ERC-1155 balance row (0 for a sold-out holder), or 404 when never seen
 
-The API sends CORS headers (`CORS_ORIGIN`) and answers `OPTIONS` preflight so the pluco web app can call it cross-origin from the browser. List endpoints accept `?limit=` (1–1000, default 1000; `/market/sales` defaults to 100) and `?offset=`; invalid values return 400. `HEAD` mirrors `GET` without a body.
+The API sends CORS headers (`CORS_ORIGIN`) and answers `OPTIONS` preflight so the pluco web app can call it cross-origin from the browser. List endpoints accept `?limit=` (1–1000, default 1000; `/market/sales` defaults to 100) and `?offset=`; invalid values return 400, as do token ids above uint256. `HEAD` mirrors `GET` without a body. Requests are rate-limited per client IP (`API_RATE_LIMIT_PER_MIN`).
 
 ## Data model
 

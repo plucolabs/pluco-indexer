@@ -12,11 +12,11 @@ describe.skipIf(!databaseUrl)("PgRepository", () => {
     pool = new Pool({ connectionString: databaseUrl });
     repo = new PgRepository(pool);
     await repo.migrate();
-    await pool.query("TRUNCATE ranges, pieces, transfers, sales, sync_state, market_listings, market_offers, market_sales, contract_events, collection_1155_balances, collection_1155_transfers, collection_tokens, collection_transfers, collections RESTART IDENTITY");
+    await pool.query("TRUNCATE invalidated_vouchers, ranges, pieces, transfers, sales, sync_state, market_listings, market_offers, market_sales, contract_events, collection_1155_balances, collection_1155_transfers, collection_tokens, collection_transfers, collections RESTART IDENTITY");
   });
 
   afterAll(async () => {
-    await pool?.query("TRUNCATE ranges, pieces, transfers, sales, sync_state, market_listings, market_offers, market_sales, contract_events, collection_1155_balances, collection_1155_transfers, collection_tokens, collection_transfers, collections RESTART IDENTITY");
+    await pool?.query("TRUNCATE invalidated_vouchers, ranges, pieces, transfers, sales, sync_state, market_listings, market_offers, market_sales, contract_events, collection_1155_balances, collection_1155_transfers, collection_tokens, collection_transfers, collections RESTART IDENTITY");
     await pool?.end();
   });
 
@@ -209,5 +209,19 @@ describe.skipIf(!databaseUrl)("PgRepository", () => {
 
     // Migration is idempotent under repeat calls.
     await repo.migrate();
+  });
+
+  it("cursor is forward-only and voucher invalidation tombstones", async () => {
+    await repo.setCursor(100n);
+    await repo.setCursor(90n);
+    expect(await repo.getCursor()).toBe(100n);
+    const hash = "0x" + "cd".repeat(32);
+    await repo.invalidateVoucher(hash);
+    await repo.upsertRange({
+      rangeId: "99", voucherHash: hash, creator: "0xcreator", buyer: null,
+      rangeStart: "990", rangeEnd: "991", price: "1", expiresAt: "2000",
+      blockNumber: "95", txHash: "0xrange99",
+    });
+    expect((await repo.getListings()).find((l) => l.rangeId === "99")?.invalidated).toBe(true);
   });
 });
