@@ -75,7 +75,7 @@ describe("core 9a7c378 event signatures", () => {
       1n,
       3n,
       100n,
-      2000n,
+      2000000000n,
     ]);
     const decoded = decodeEventLog({ abi: [RANGE_RESERVED], topics, data });
     expect(decoded.args).toMatchObject({ buyer: BUYER, creator: CREATOR, rangeStart: 1n, price: 100n });

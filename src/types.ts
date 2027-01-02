@@ -83,7 +83,7 @@ export interface Repository {
   recordSale(sale: SaleRecord): Promise<void>;
   getPiece(tokenId: string): Promise<Piece | null>;
   getSalesByCreator(creator: string, page?: PageOptions): Promise<SaleRecord[]>;
-  getListings(page?: PageOptions & { excludeInvalidated?: boolean }): Promise<Listing[]>;
+  getListings(page?: PageOptions & { excludeInvalidated?: boolean; excludeExpired?: boolean }): Promise<Listing[]>;
   upsertMarketListing(listing: MarketListingRecord): Promise<void>;
   updateMarketListingPrice(listingId: string, price: string, paymentToken: string, blockNumber: string, txHash: string, logIndex?: number): Promise<void>;
   closeMarketListing(listingId: string, blockNumber: string, txHash: string, logIndex?: number): Promise<void>;
@@ -103,7 +103,9 @@ export interface Repository {
   revertCollection1155Transfer(txHash: string, logIndex: number): Promise<void>;
   getCollection1155Balance(collection: string, tokenId: string, owner: string): Promise<Collection1155Balance | null>;
   getCollection1155Balances(collection: string, tokenId?: string, page?: PageOptions): Promise<Collection1155Balance[]>;
+  /** Active listings with a known collection (PriceUpdated placeholders stay hidden until Listed fills them). */
   getMarketListings(page?: PageOptions): Promise<MarketListingRecord[]>;
+  /** Active offers that have not passed expiresAt (acceptOffer reverts after expiry, event or not). */
   getMarketOffers(page?: PageOptions): Promise<MarketOfferRecord[]>;
   getMarketSales(page?: PageOptions): Promise<MarketSaleRecord[]>;
 }

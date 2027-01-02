@@ -119,10 +119,11 @@ export function parseConfig(env: Record<string, string | undefined> = process.en
   try {
     rpc = new URL(rpcUrl);
   } catch {
-    throw new Error(`BASE_RPC_URL must be an http(s) URL, got ${JSON.stringify(rpcUrl)}`);
+    // Never echo the value: RPC URLs routinely carry an API key.
+    throw new Error("BASE_RPC_URL must be an http(s) URL");
   }
   if (rpc.protocol !== "http:" && rpc.protocol !== "https:") {
-    throw new Error(`BASE_RPC_URL must be an http(s) URL, got ${JSON.stringify(rpcUrl)}`);
+    throw new Error("BASE_RPC_URL must be an http(s) URL");
   }
 
   const chunkSize = parseBigIntEnv(env, "CHUNK_SIZE", "2000", 1_000_000n);

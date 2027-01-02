@@ -247,4 +247,48 @@ describe.skipIf(!databaseUrl)("PgRepository", () => {
     });
     expect((await repo.getListings()).find((l) => l.rangeId === "99")?.invalidated).toBe(true);
   });
+  it("hides expired offers and placeholder listings; tombstone stays authoritative", async () => {
+    const zero = "0x0000000000000000000000000000000000000000";
+    const future = String(Math.floor(Date.now() / 1000) + 3600);
+    await repo.upsertMarketOffer({
+      offerId: "900", collection: "0xcollection", tokenId: "7", bidder: "0xalice", amount: "5",
+      paymentToken: zero, expiresAt: "1000", status: "active", blockNumber: "110", txHash: "0xo900", logIndex: 0,
+    });
+    await repo.upsertMarketOffer({
+      offerId: "901", collection: "0xcollection", tokenId: "7", bidder: "0xalice", amount: "5",
+      paymentToken: zero, expiresAt: future, status: "active", blockNumber: "110", txHash: "0xo901", logIndex: 1,
+    });
+    expect((await repo.getMarketOffers()).map((o) => o.offerId)).toContain("901");
+    expect((await repo.getMarketOffers()).map((o) => o.offerId)).not.toContain("900");
+
+    await repo.updateMarketListingPrice("900", "10", zero, "111", "0xp900", 0);
+    expect((await repo.getMarketListings()).map((l) => l.listingId)).not.toContain("900");
+    await repo.upsertMarketListing({
+      listingId: "900", collection: "0xcollection", tokenId: "7", seller: "0xalice", price: "9",
+      paymentToken: zero, active: true, blockNumber: "109", txHash: "0xl900", logIndex: 0,
+    });
+    expect((await repo.getMarketListings()).map((l) => l.listingId)).toContain("900");
+
+    // Simulate the overlapping-run race where ranges.invalidated missed
+    // the update: the tombstone row alone must still invalidate on read.
+    const hash = "0x" + "ef".repeat(32);
+    await repo.upsertRange({
+      rangeId: "900", voucherHash: hash, creator: "0xcreator", buyer: null,
+      rangeStart: "9000", rangeEnd: "9001", price: "1", expiresAt: future,
+      blockNumber: "112", txHash: "0xrange900",
+    });
+    await repo.invalidateVoucher(hash);
+    await pool.query("UPDATE ranges SET invalidated = FALSE WHERE range_id = 900");
+    expect((await repo.getListings()).find((l) => l.rangeId === "900")?.invalidated).toBe(true);
+    expect((await repo.getListings({ excludeInvalidated: true })).map((l) => l.rangeId)).not.toContain("900");
+
+    await repo.upsertRange({
+      rangeId: "901", voucherHash: "0x" + "ab".repeat(32), creator: "0xcreator", buyer: null,
+      rangeStart: "9010", rangeEnd: "9011", price: "1", expiresAt: "1000",
+      blockNumber: "112", txHash: "0xrange901",
+    });
+    expect((await repo.getListings({ excludeExpired: true })).map((l) => l.rangeId)).not.toContain("901");
+    expect((await repo.getListings()).map((l) => l.rangeId)).toContain("901");
+  });
+
 });

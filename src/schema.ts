@@ -54,7 +54,9 @@ CREATE TABLE IF NOT EXISTS sales (
   UNIQUE (tx_hash, log_index)
 );
 
-CREATE INDEX IF NOT EXISTS idx_sales_creator ON sales (creator);
+-- idx_sales_creator (creator) was redundant beside the lower(creator) index
+-- below (every creator read is case-insensitive); drop it on existing DBs.
+DROP INDEX IF EXISTS idx_sales_creator;
 CREATE INDEX IF NOT EXISTS idx_sales_creator_lower ON sales (lower(creator), block_number DESC, log_index DESC);
 CREATE INDEX IF NOT EXISTS idx_transfers_token ON transfers (token_id);
 CREATE INDEX IF NOT EXISTS idx_pieces_owner ON pieces (owner);

@@ -1,8 +1,9 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { createApi } from "../src/api.js";
 import { parseConfig } from "../src/config.js";
 import { InMemoryRepository } from "../src/repository.js";
-import { withRetry } from "../src/retry.js";
+import { formatError, pollDelayMs, withRetry } from "../src/retry.js";
 
 const ENV = {
   DATABASE_URL: "postgres://pluco:pluco@localhost:5432/pluco",
@@ -115,5 +116,37 @@ describe("withRetry", () => {
       ),
     ).rejects.toThrow("failure 3");
     expect(calls).toBe(3);
+  });
+});
+
+describe("poll backoff and log redaction", () => {
+  it("never polls faster than POLL_MS while failing", () => {
+    expect(pollDelayMs(4000, 0)).toBe(4000);
+    expect(pollDelayMs(4000, 1)).toBe(8000);
+    expect(pollDelayMs(4000, 10)).toBe(60_000);
+    // Free-tier cadence: a 15-minute interval must not collapse to 60s
+    // during an outage and keep serverless Postgres awake.
+    expect(pollDelayMs(900_000, 1)).toBe(900_000);
+    expect(pollDelayMs(900_000, 5)).toBe(900_000);
+  });
+
+  it("redacts connection URLs from error summaries", () => {
+    const rpc = formatError(new Error("HTTP request failed. URL: https://base.example/v2/SECRETKEY Status: 429"));
+    expect(rpc).toContain("https://base.example");
+    expect(rpc).not.toContain("SECRETKEY");
+    const db = formatError(new Error("connect postgres://user:dbpass@db.example:5432/pluco failed"));
+    expect(db).toContain("postgres://db.example:5432");
+    expect(db).not.toContain("dbpass");
+    expect(formatError("plain failure")).toBe("plain failure");
+  });
+
+  it("withRetry validates attempts and delay", async () => {
+    await expect(withRetry(async () => "x", { attempts: 0 })).rejects.toThrow(/attempts/);
+    await expect(withRetry(async () => "x", { delayMs: 60_001 })).rejects.toThrow(/delayMs/);
+  });
+
+  it("docker compose passes RUN_ONCE through instead of silently serving", () => {
+    const compose = readFileSync(new URL("../docker-compose.yml", import.meta.url), "utf8");
+    expect(compose).toContain("RUN_ONCE: ${RUN_ONCE:-0}");
   });
 });

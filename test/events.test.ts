@@ -37,13 +37,14 @@ describe("event alignment with pluco-core", () => {
   it("covers the storefront and marketplace event names", () => {
     const storefront = STOREFRONT_EVENTS.map((e) => e.name);
     const marketplace = MARKETPLACE_EVENTS.map((e) => e.name);
-    for (const name of ["RangeReserved", "Mint", "VoucherRedeemed", "VoucherInvalidated", "Transfer", "Withdrawn", "WithdrawnTo", "VoucherSignerSet", "RoyaltySet"]) {
+    for (const name of ["RangeReserved", "Mint", "VoucherRedeemed", "VoucherInvalidated", "Transfer", "Withdrawn", "WithdrawnTo", "VoucherSignerSet", "RoyaltySet", "ContractURIUpdated"]) {
       expect(storefront).toContain(name);
     }
     for (const name of ["Listed", "PriceUpdated", "Delisted", "Sold", "OfferMade", "OfferCancelled", "OfferExpired", "OfferAccepted", "Withdrawn", "WithdrawnTo", "PaymentTokenSet"]) {
       expect(marketplace).toContain(name);
     }
     expect(REGISTRY_EVENTS.map((e) => e.name)).toContain("CollectionRegistered");
+    expect(REGISTRY_EVENTS.map((e) => e.name)).toContain("CollectionNameCategoryUpdated");
     expect(FACTORY_EVENTS.map((e) => e.name)).toContain("CollectionCreated");
     for (const name of ["ContractURIUpdated", "SaleToggled", "ProvenanceCommitted", "ArtMinted", "FeeAccrued", "DefaultRoyaltyUpdated", "ProceedsWithdrawn", "Withdrawn", "WithdrawnTo"]) {
       expect(COLLECTION_EVENTS.map((e) => e.name)).toContain(name);

@@ -22,8 +22,7 @@ import type {
   TransferRecord,
 } from "./types.js";
 
-/** Validated LIMIT/OFFSET clause; page values are checked integers, never raw input. */
-function pageClause(page?: PageOptions, defaultLimit?: number): string {
+function validatePage(page?: PageOptions, defaultLimit?: number): { limit?: number; offset: number } {
   const limit = page?.limit ?? defaultLimit;
   const offset = page?.offset ?? 0;
   for (const [name, value] of [["limit", limit], ["offset", offset]] as const) {
@@ -31,13 +30,25 @@ function pageClause(page?: PageOptions, defaultLimit?: number): string {
       throw new Error(`Invalid page ${name}: expected a positive integer`);
     }
   }
+  return { limit, offset };
+}
+
+/** Validated LIMIT/OFFSET clause; page values are checked integers, never raw input. */
+function pageClause(page?: PageOptions, defaultLimit?: number): string {
+  const { limit, offset } = validatePage(page, defaultLimit);
   return `${limit === undefined ? "" : ` LIMIT ${limit}`}${offset > 0 ? ` OFFSET ${offset}` : ""}`;
 }
 
 function slicePage<T>(rows: T[], page?: PageOptions, defaultLimit?: number): T[] {
-  const limit = page?.limit ?? defaultLimit;
-  const offset = page?.offset ?? 0;
+  // Same validation as the Postgres path: a negative offset must throw,
+  // not silently slice from the end of the array.
+  const { limit, offset } = validatePage(page, defaultLimit);
   return limit === undefined ? rows.slice(offset) : rows.slice(offset, offset + limit);
+}
+
+/** Current unix time in seconds, for expiry filters matching core semantics (expired when now > expiresAt). */
+function nowSeconds(): number {
+  return Math.floor(Date.now() / 1000);
 }
 
 /** True when the stored (blockNumber, logIndex) marker is strictly after the incoming event. */
@@ -89,7 +100,8 @@ export class PgRepository implements Repository {
     await this.pool.query(
       `INSERT INTO ranges (range_id, voucher_hash, creator, buyer, range_start, range_end, price, expires_at, invalidated, block_number, tx_hash)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8, EXISTS (SELECT 1 FROM invalidated_vouchers WHERE voucher_hash = $2),$9,$10)
-       ON CONFLICT (range_id) DO UPDATE SET buyer = COALESCE(ranges.buyer, EXCLUDED.buyer)`,
+       ON CONFLICT (range_id) DO UPDATE SET buyer = COALESCE(ranges.buyer, EXCLUDED.buyer),
+         invalidated = ranges.invalidated OR EXISTS (SELECT 1 FROM invalidated_vouchers WHERE voucher_hash = ranges.voucher_hash)`,
       [
         range.rangeId,
         range.voucherHash,
@@ -222,9 +234,25 @@ export class PgRepository implements Repository {
     return result.rows as SaleRecord[];
   }
 
-  async getListings(page?: PageOptions & { excludeInvalidated?: boolean }): Promise<Listing[]> {
+  async getListings(page?: PageOptions & { excludeInvalidated?: boolean; excludeExpired?: boolean }): Promise<Listing[]> {
+    // The tombstone table is authoritative for invalidation: an
+    // overlapping run can interleave upsertRange/invalidateVoucher so the
+    // ranges.invalidated flag misses the update, but the tombstone row
+    // itself is never missed by this read.
+    const conditions: string[] = [];
+    const params: number[] = [];
+    if (page?.excludeInvalidated) {
+      conditions.push("NOT ranges.invalidated AND NOT EXISTS (SELECT 1 FROM invalidated_vouchers WHERE voucher_hash = ranges.voucher_hash)");
+    }
+    if (page?.excludeExpired) {
+      params.push(nowSeconds());
+      conditions.push(`ranges.expires_at >= $${params.length}`);
+    }
     const result = await this.pool.query(
-      `SELECT range_id AS "rangeId", voucher_hash AS "voucherHash", creator, buyer, range_start AS "rangeStart", range_end AS "rangeEnd", price, expires_at AS "expiresAt", invalidated FROM ranges${page?.excludeInvalidated ? " WHERE NOT invalidated" : ""} ORDER BY range_id DESC${pageClause(page)}`,
+      `SELECT range_id AS "rangeId", voucher_hash AS "voucherHash", creator, buyer, range_start AS "rangeStart", range_end AS "rangeEnd", price, expires_at AS "expiresAt",
+              (ranges.invalidated OR EXISTS (SELECT 1 FROM invalidated_vouchers WHERE voucher_hash = ranges.voucher_hash)) AS invalidated
+       FROM ranges${conditions.length ? ` WHERE ${conditions.join(" AND ")}` : ""} ORDER BY range_id DESC${pageClause(page)}`,
+      params,
     );
     return result.rows as Listing[];
   }
@@ -392,20 +420,27 @@ export class PgRepository implements Repository {
   }
 
   async getMarketListings(page?: PageOptions): Promise<MarketListingRecord[]> {
+    // collection IS NOT NULL hides PriceUpdated placeholders (partial
+    // start) until their Listed event fills the row; a real listing
+    // always carries its collection.
     const result = await this.pool.query(
       `SELECT listing_id AS "listingId", collection, token_id AS "tokenId", seller, price,
               payment_token AS "paymentToken", active, block_number AS "blockNumber", tx_hash AS "txHash", log_index AS "logIndex"
-       FROM market_listings WHERE active ORDER BY listing_id DESC${pageClause(page)}`,
+       FROM market_listings WHERE active AND collection IS NOT NULL ORDER BY listing_id DESC${pageClause(page)}`,
     );
     return result.rows as MarketListingRecord[];
   }
 
   async getMarketOffers(page?: PageOptions): Promise<MarketOfferRecord[]> {
+    // acceptOffer reverts once block.timestamp > expiresAt, so an offer
+    // past expiry is not active even before anyone emits OfferExpired.
     const result = await this.pool.query(
       `SELECT offer_id AS "offerId", collection, token_id AS "tokenId", bidder, amount,
               payment_token AS "paymentToken", expires_at AS "expiresAt", status,
               block_number AS "blockNumber", tx_hash AS "txHash", log_index AS "logIndex"
-       FROM market_offers WHERE status = 'active' ORDER BY offer_id DESC${pageClause(page)}`,
+       FROM market_offers WHERE status = 'active' AND (expires_at IS NULL OR expires_at >= $1)
+       ORDER BY offer_id DESC${pageClause(page)}`,
+      [nowSeconds()],
     );
     return result.rows as MarketOfferRecord[];
   }
@@ -738,7 +773,9 @@ export class InMemoryRepository implements Repository {
     let containing: (RangeRecord & { invalidated: boolean }) | undefined;
     for (const range of this.ranges.values()) {
       if (range.creator.toLowerCase() !== lowerCreator) continue;
-      if (BigInt(range.rangeStart) <= tokenId && tokenId <= BigInt(range.rangeEnd)) containing = range;
+      if (BigInt(range.rangeStart) > tokenId || tokenId > BigInt(range.rangeEnd)) continue;
+      // Highest rangeId wins, matching the Postgres ORDER BY range_id DESC.
+      if (!containing || BigInt(range.rangeId) > BigInt(containing.rangeId)) containing = range;
     }
     const piece = this.pieces.get(mint.tokenId) ?? {
       tokenId: mint.tokenId,
@@ -785,10 +822,12 @@ export class InMemoryRepository implements Repository {
     );
   }
 
-  async getListings(page?: PageOptions & { excludeInvalidated?: boolean }): Promise<Listing[]> {
+  async getListings(page?: PageOptions & { excludeInvalidated?: boolean; excludeExpired?: boolean }): Promise<Listing[]> {
+    const now = BigInt(nowSeconds());
     return slicePage([...this.ranges.values()]
-      .filter((r) => !page?.excludeInvalidated || !r.invalidated)
-      .sort((a, b) => (BigInt(b.rangeId) > BigInt(a.rangeId) ? 1 : -1))
+      .filter((r) => !page?.excludeInvalidated || !(r.invalidated || this.invalidatedVouchers.has(r.voucherHash)))
+      .filter((r) => !page?.excludeExpired || BigInt(r.expiresAt) >= now)
+      .sort((a, b) => (BigInt(b.rangeId) > BigInt(a.rangeId) ? 1 : BigInt(b.rangeId) < BigInt(a.rangeId) ? -1 : 0))
       .map((r) => ({
       rangeId: r.rangeId,
       voucherHash: r.voucherHash,
@@ -798,7 +837,7 @@ export class InMemoryRepository implements Repository {
       rangeEnd: r.rangeEnd,
       price: r.price,
       expiresAt: r.expiresAt,
-      invalidated: r.invalidated,
+      invalidated: r.invalidated || this.invalidatedVouchers.has(r.voucherHash),
     })), page);
   }
   async upsertMarketListing(listing: MarketListingRecord): Promise<void> {
@@ -886,15 +925,19 @@ export class InMemoryRepository implements Repository {
   }
 
   async getMarketListings(page?: PageOptions): Promise<MarketListingRecord[]> {
+    // collection IS NOT NULL hides PriceUpdated placeholders (partial
+    // start) until their Listed event fills the row; a real listing
+    // always carries its collection.
     return slicePage([...this.marketListings.values()]
-      .filter((l) => l.active)
-      .sort((a, b) => (BigInt(b.listingId) > BigInt(a.listingId) ? 1 : -1)), page);
+      .filter((l) => l.active && l.collection !== null)
+      .sort((a, b) => (BigInt(b.listingId) > BigInt(a.listingId) ? 1 : BigInt(b.listingId) < BigInt(a.listingId) ? -1 : 0)), page);
   }
 
   async getMarketOffers(page?: PageOptions): Promise<MarketOfferRecord[]> {
+    const now = BigInt(nowSeconds());
     return slicePage([...this.marketOffers.values()]
-      .filter((o) => o.status === "active")
-      .sort((a, b) => (BigInt(b.offerId) > BigInt(a.offerId) ? 1 : -1)), page);
+      .filter((o) => o.status === "active" && (o.expiresAt === null || BigInt(o.expiresAt) >= now))
+      .sort((a, b) => (BigInt(b.offerId) > BigInt(a.offerId) ? 1 : BigInt(b.offerId) < BigInt(a.offerId) ? -1 : 0)), page);
   }
 
   async getMarketSales(page?: PageOptions): Promise<MarketSaleRecord[]> {

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.3
+
+- Full comb. Aligned ahead of the next pluco-core version (watching a topic the deployed contracts never emit is harmless): storefront `ContractURIUpdated` is recorded in `contract_events` with source `storefront`, and registry `CollectionNameCategoryUpdated` updates stored name/category from the log itself (empty category included, metadata URI preserved) and is recorded verbatim; `CollectionStatusChanged` is now recorded too, so activation history survives, not just the current flag. Drift tests pass against the in-flight core artifacts as well as core 9a7c378 signatures for every other contract.
+- API correctness: `/market/offers` excludes offers past `expiresAt` (`acceptOffer` reverts after expiry even before `OfferExpired` is emitted), `/listings` excludes time-expired voucher ranges, and `/market/listings` hides `PriceUpdated` placeholders until their `Listed` event fills the collection. `?offset=` is capped at 1,000,000 (deep offsets scan-and-discard in Postgres), zero-padded token ids canonicalize instead of failing the uint256 check, the per-IP rate-limit window map is hard-capped with oldest-window eviction, and the server caps concurrent connections.
+- RPC resilience: `getBlockNumber` and registry `get()` re-reads retry rate-limit/timeout failures with the same backoff as `getLogs`, so one 429 no longer loses a whole `RUN_ONCE` slot; registry re-reads for a chunk run with bounded parallelism (10) instead of one round-trip per collection. `maxRetries`/`retryDelayMs` are capped so backoff cannot overflow `setTimeout` into a busy loop.
+- Database load: collection polling reads the collections table once per poll and tracks cursors locally across chunks (was one full read per chunk during backfill). Poll failure backoff never runs faster than `POLL_MS`, so the 15-minute free-tier cadence no longer collapses to 60s during an outage and keeps Neon compute awake. The redundant `idx_sales_creator` index is dropped (every creator read uses the `lower(creator)` index).
+- Voucher invalidation: the `invalidated_vouchers` tombstone is authoritative on read and on range replay, so an overlapping-run race that misses the `ranges.invalidated` flag update still reads invalidated.
+- Log safety: error summaries redact connection URLs (RPC API keys, database passwords) before reaching host logs, and `BASE_RPC_URL` config errors no longer echo the value. `START_BLOCK=0` warns loudly (genesis backfill footgun on Base), a second shutdown signal exits immediately instead of waiting out a long backfill chunk, and docker compose passes `RUN_ONCE` through instead of silently serving.
+- Parity/validation: in-memory pagination validates page options exactly like Postgres (negative offset throws instead of slicing from the end), mint range attribution picks the highest containing rangeId in both repositories, `withRetry` validates its options, and `noUnusedLocals`/`noUnusedParameters` are on.
+
 ## 0.6.2
 
 - Aligned to pluco-core 9a7c378 (since 8de1554).

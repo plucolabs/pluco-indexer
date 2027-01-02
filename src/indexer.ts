@@ -39,6 +39,8 @@ export const OWNERSHIP_TRANSFERRED = parseAbiItem(
 export const METADATA_UPDATE = parseAbiItem("event MetadataUpdate(uint256 _tokenId)");
 export const BATCH_METADATA_UPDATE = parseAbiItem("event BatchMetadataUpdate(uint256 _fromTokenId, uint256 _toTokenId)");
 export const EIP712_DOMAIN_CHANGED = parseAbiItem("event EIP712DomainChanged()");
+// Same signature on PlucoStorefront and PlucoCollection.
+export const CONTRACT_URI_UPDATED = parseAbiItem("event ContractURIUpdated(string uri)");
 
 export const STOREFRONT_EVENTS = [
   RANGE_RESERVED,
@@ -58,6 +60,7 @@ export const STOREFRONT_EVENTS = [
   METADATA_UPDATE,
   BATCH_METADATA_UPDATE,
   EIP712_DOMAIN_CHANGED,
+  CONTRACT_URI_UPDATED,
 ] as const;
 
 // --------------------------------------------------------- PlucoMarketplace
@@ -116,6 +119,13 @@ export const COLLECTION_REGISTERED = parseAbiItem(
 );
 export const COLLECTION_STATUS_CHANGED = parseAbiItem("event CollectionStatusChanged(address indexed collection, bool active)");
 export const COLLECTION_METADATA_UPDATED = parseAbiItem("event CollectionMetadataUpdated(address indexed collection, string metadataURI)");
+// setNameCategory emits this with the new name/category in the log (and
+// still emits CollectionMetadataUpdated as a re-read signal for older
+// indexers). Watching a topic the deployed registry never emits is
+// harmless, so this is safe ahead of that core version deploying.
+export const COLLECTION_NAME_CATEGORY_UPDATED = parseAbiItem(
+  "event CollectionNameCategoryUpdated(address indexed collection, string name, string category)",
+);
 export const COLLECTION_ARTIST_CHANGED = parseAbiItem(
   "event CollectionArtistChanged(address indexed collection, address indexed previousArtist, address indexed newArtist)",
 );
@@ -134,6 +144,7 @@ export const REGISTRY_EVENTS = [
   COLLECTION_REGISTERED,
   COLLECTION_STATUS_CHANGED,
   COLLECTION_METADATA_UPDATED,
+  COLLECTION_NAME_CATEGORY_UPDATED,
   COLLECTION_ARTIST_CHANGED,
   REGISTRAR_SET,
   OWNERSHIP_TRANSFERRED,
@@ -155,7 +166,6 @@ export const TRANSFER_BATCH = parseAbiItem(
 );
 
 // ---------------------------------------------------------- PlucoCollection
-export const CONTRACT_URI_UPDATED = parseAbiItem("event ContractURIUpdated(string uri)");
 export const SALE_TOGGLED = parseAbiItem("event SaleToggled(bool open)");
 export const PROVENANCE_COMMITTED = parseAbiItem("event ProvenanceCommitted(string provenanceHash)");
 export const ART_MINTED = parseAbiItem("event ArtMinted(address indexed to, uint256 indexed tokenId, string uri)");
@@ -302,11 +312,13 @@ function assertConfig(config: IndexerConfig): void {
   if (typeof config.chunkSize !== "bigint" || config.chunkSize <= 0n) {
     throw new Error("Invalid chunkSize: expected a positive bigint");
   }
-  if (config.maxRetries !== undefined && (!Number.isSafeInteger(config.maxRetries) || config.maxRetries < 0)) {
-    throw new Error("Invalid maxRetries: expected a non-negative integer");
+  if (config.maxRetries !== undefined && (!Number.isSafeInteger(config.maxRetries) || config.maxRetries < 0 || config.maxRetries > 10)) {
+    throw new Error("Invalid maxRetries: expected an integer between 0 and 10");
   }
-  if (config.retryDelayMs !== undefined && (!Number.isFinite(config.retryDelayMs) || config.retryDelayMs < 0)) {
-    throw new Error("Invalid retryDelayMs: expected a non-negative number");
+  // Cap below setTimeout's 2^31-1 overflow, which would fire immediately
+  // and turn backoff into a busy retry loop.
+  if (config.retryDelayMs !== undefined && (!Number.isFinite(config.retryDelayMs) || config.retryDelayMs < 0 || config.retryDelayMs > 60_000)) {
+    throw new Error("Invalid retryDelayMs: expected a number between 0 and 60000");
   }
 }
 
@@ -339,6 +351,24 @@ const RANGE_ERROR = /block range|range too|too many (results|logs)|result limit|
 const RETRYABLE_ERROR = /429|rate.?limit|too many requests|timeout|timed out|temporarily|econnreset|etimedout|502|503|504/;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Retry one RPC call on rate-limit/timeout/transient failures with the
+ * same classification and backoff as getLogs. A one-shot RUN_ONCE job
+ * must not lose its whole 15-minute slot to a single 429 from
+ * getBlockNumber or a registry re-read.
+ */
+async function rpcWithRetry<T>(config: IndexerConfig, operation: () => Promise<T>): Promise<T> {
+  const maxRetries = config.maxRetries ?? 5;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (!RETRYABLE_ERROR.test(errorText(error)) || attempt >= maxRetries) throw error;
+      await sleep((config.retryDelayMs ?? 500) * 2 ** attempt);
+    }
+  }
+}
 
 /**
  * getLogs that survives real RPC behavior: oversized ranges are halved
@@ -460,29 +490,46 @@ async function enrichRegistryLogs(
   if (!config.registryAddress) return;
   const readContract = (client as { readContract?: unknown }).readContract;
   if (typeof readContract !== "function") return;
-  const cache = new Map<string, RegistryCollection | null>();
+  const wanted = new Map<string, string>();
   for (const log of decoded) {
     if (log.source !== "registry") continue;
     if (log.eventName !== "CollectionRegistered" && log.eventName !== "CollectionMetadataUpdated") continue;
     const collection = log.args.collection;
     if (typeof collection !== "string" || !isAddress(collection, { strict: false })) continue;
-    const key = collection.toLowerCase();
-    if (!cache.has(key)) {
-      const params = {
-        address: config.registryAddress,
-        abi: [REGISTRY_GET],
-        functionName: "get",
-        args: [collection as `0x${string}`],
-      };
-      let raw: unknown;
-      try {
-        raw = await (readContract as (p: unknown) => Promise<unknown>).call(client, { ...params, blockNumber: head });
-      } catch {
-        raw = await (readContract as (p: unknown) => Promise<unknown>).call(client, params);
-      }
-      cache.set(key, normalizeRegistryCollection(raw));
+    wanted.set(collection.toLowerCase(), collection);
+  }
+  const cache = new Map<string, RegistryCollection | null>();
+  const readOne = async (collection: string): Promise<void> => {
+    const params = {
+      address: config.registryAddress,
+      abi: [REGISTRY_GET],
+      functionName: "get",
+      args: [collection as `0x${string}`],
+    };
+    let raw: unknown;
+    try {
+      raw = await rpcWithRetry(config, () =>
+        (readContract as (p: unknown) => Promise<unknown>).call(client, { ...params, blockNumber: head }),
+      );
+    } catch {
+      raw = await rpcWithRetry(config, () =>
+        (readContract as (p: unknown) => Promise<unknown>).call(client, params),
+      );
     }
-    log.registryCollection = cache.get(key) ?? null;
+    cache.set(collection.toLowerCase(), normalizeRegistryCollection(raw));
+  };
+  // Bounded parallelism: a chunk registering many collections must not
+  // serialize one RPC round-trip per collection, nor burst unbounded.
+  const collections = [...wanted.values()];
+  for (let i = 0; i < collections.length; i += 10) {
+    await Promise.all(collections.slice(i, i + 10).map(readOne));
+  }
+  for (const log of decoded) {
+    if (log.source !== "registry") continue;
+    if (log.eventName !== "CollectionRegistered" && log.eventName !== "CollectionMetadataUpdated") continue;
+    const collection = log.args.collection;
+    if (typeof collection !== "string" || !isAddress(collection, { strict: false })) continue;
+    log.registryCollection = cache.get(collection.toLowerCase()) ?? null;
   }
 }
 
@@ -507,14 +554,24 @@ async function pollCollections(
 ): Promise<void> {
   if (head < 0n) return; // confirmations beyond head: nothing is confirmed yet
   const known = knownAddresses(config);
+  // One collections read per poll, with cursors tracked locally as chunks
+  // land. Re-reading every collection row per chunk (the old loop) made
+  // backfill cost O(chunks x collections) database reads and kept
+  // scale-to-zero Postgres awake; the pending set cannot grow during
+  // this pass, since collection logs never discover new collections.
+  const tracked = new Map<string, bigint>();
+  for (const collection of await repo.getCollections()) {
+    if (known.has(collection.address.toLowerCase())) continue;
+    tracked.set(
+      collection.address.toLowerCase(),
+      collection.lastIndexedBlock === null ? config.startBlock - 1n : BigInt(collection.lastIndexedBlock),
+    );
+  }
   // Only write rows that are missing: re-ensuring every configured
-  // collection on every poll is a database write per poll that also
-  // keeps scale-to-zero Postgres awake for nothing.
-  const existing = new Set(
-    (config.collectionAddresses?.length ? await repo.getCollections() : []).map((c) => c.address.toLowerCase()),
-  );
+  // collection on every poll is a database write per poll.
   for (const address of config.collectionAddresses ?? []) {
-    if (known.has(address.toLowerCase()) || existing.has(address.toLowerCase())) continue;
+    const key = address.toLowerCase();
+    if (known.has(key) || tracked.has(key)) continue;
     await repo.ensureCollection({
       address,
       creator: null,
@@ -524,26 +581,21 @@ async function pollCollections(
       discoveredBlock: config.startBlock.toString(),
       startBlock: config.startBlock.toString(),
     });
+    tracked.set(key, config.startBlock - 1n);
   }
 
   for (;;) {
-    const pending = (await repo.getCollections()).filter(
-      (c) =>
-        !known.has(c.address.toLowerCase()) &&
-        (c.lastIndexedBlock === null ? config.startBlock <= head : BigInt(c.lastIndexedBlock) < head),
-    );
+    const pending = [...tracked.entries()].filter(([, cursor]) => cursor < head);
     if (pending.length === 0) return;
-    const cursorOf = (c: (typeof pending)[number]) =>
-      c.lastIndexedBlock === null ? config.startBlock - 1n : BigInt(c.lastIndexedBlock);
-    const minCursor = pending.reduce((min, c) => (cursorOf(c) < min ? cursorOf(c) : min), cursorOf(pending[0]));
-    const group = pending.filter((c) => cursorOf(c) === minCursor);
+    const minCursor = pending.reduce((min, [, cursor]) => (cursor < min ? cursor : min), pending[0][1]);
+    const group = pending.filter(([, cursor]) => cursor === minCursor).map(([address]) => address);
     const from = minCursor + 1n;
     const to = from + config.chunkSize - 1n > head ? head : from + config.chunkSize - 1n;
     // Cap addresses per getLogs call: RPCs reject very large address arrays,
     // and one oversized request must not stall every collection behind it.
     for (let i = 0; i < group.length; i += 50) {
       const batch = group.slice(i, i + 50);
-      const addresses = batch.map((c) => c.address as `0x${string}`);
+      const addresses = batch as `0x${string}`[];
       const logs = await getLogsResilient(
         client,
         { address: addresses.length === 1 ? addresses[0] : addresses, events: COLLECTION_EVENTS as never, fromBlock: from, toBlock: to },
@@ -552,7 +604,10 @@ async function pollCollections(
       const decoded = decodeLogs(logs, "collection", addresses[0], config);
       sortDecoded(decoded);
       for (const log of decoded) await applyLog(repo, log);
-      for (const collection of batch) await repo.setCollectionCursor(collection.address, to);
+      for (const address of batch) {
+        await repo.setCollectionCursor(address, to);
+        tracked.set(address, to);
+      }
     }
   }
 }
@@ -564,7 +619,7 @@ export async function pollOnce(
   latestBlock?: bigint,
 ): Promise<bigint> {
   assertConfig(config);
-  const headRaw = latestBlock ?? (await client.getBlockNumber());
+  const headRaw = latestBlock ?? (await rpcWithRetry(config, () => client.getBlockNumber()));
   const confirmations = config.confirmations ?? 0n;
   // Negative when no block has enough confirmations yet: index nothing
   // rather than pretending genesis is confirmed.

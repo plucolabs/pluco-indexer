@@ -1,8 +1,13 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { formatError } from "./retry.js";
 import type { PageOptions, Repository } from "./types.js";
 
 const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
 const MAX_LIMIT = 1000;
+/** Deep OFFSET forces the database to scan and discard every skipped row; cap it. */
+const MAX_OFFSET = 1_000_000;
+/** Hard cap on tracked rate-limit windows, so distinct source IPs cannot grow memory without bound. */
+const MAX_RATE_WINDOWS = 10_000;
 
 export interface ApiOptions {
   /** CORS origin for browser callers; "*" by default, null disables CORS. */
@@ -55,7 +60,7 @@ function parsePage(url: URL, defaultLimit: number): PageOptions | null {
   const limit = limitRaw === null ? defaultLimit : /^\d+$/.test(limitRaw) ? Number(limitRaw) : NaN;
   const offset = offsetRaw === null ? 0 : /^\d+$/.test(offsetRaw) ? Number(offsetRaw) : NaN;
   if (!Number.isSafeInteger(limit) || limit <= 0 || limit > MAX_LIMIT) return null;
-  if (!Number.isSafeInteger(offset) || offset < 0) return null;
+  if (!Number.isSafeInteger(offset) || offset < 0 || offset > MAX_OFFSET) return null;
   return { limit, offset };
 }
 
@@ -70,9 +75,16 @@ export function createApi(repo: Repository, options: ApiOptions = {}) {
     if (rateLimit === 0) return null;
     const now = Date.now();
     const ip = req.socket.remoteAddress ?? "unknown";
-    // Prune expired windows so the map cannot grow without bound.
-    if (windows.size > 10_000) {
+    // Bound the map: prune expired windows, then evict the oldest window
+    // (Map insertion order) if a flood of distinct IPs fills it inside
+    // one minute. An evicted IP simply starts a fresh window.
+    if (!windows.has(ip) && windows.size >= MAX_RATE_WINDOWS) {
       for (const [key, w] of windows) if (now - w.windowStart >= 60_000) windows.delete(key);
+      while (windows.size >= MAX_RATE_WINDOWS) {
+        const oldest = windows.keys().next().value;
+        if (oldest === undefined) break;
+        windows.delete(oldest);
+      }
     }
     const current = windows.get(ip);
     if (!current || now - current.windowStart >= 60_000) {
@@ -115,18 +127,21 @@ export function createApi(repo: Repository, options: ApiOptions = {}) {
       }
       const page = (defaultLimit = MAX_LIMIT): PageOptions | null => {
         const parsed = parsePage(url, defaultLimit);
-        if (!parsed) sendJson(req, res, 400, { error: `limit must be 1-${MAX_LIMIT} and offset a non-negative integer` }, corsOrigin);
+        if (!parsed) sendJson(req, res, 400, { error: `limit must be 1-${MAX_LIMIT} and offset 0-${MAX_OFFSET}` }, corsOrigin);
         return parsed;
       };
       // Canonical token id (no leading zeros) so every repository agrees.
       // Ids above uint256 cannot exist on-chain; reject instead of sending
       // an unbounded digit string to Postgres.
       const tokenId = (raw: string): string | null => {
-        if (raw.length > 78 || BigInt(raw) > MAX_UINT256) {
+        // Strip leading zeros first so a zero-padded small id is the same
+        // id, not a spurious uint256 overflow.
+        const canonical = raw.replace(/^0+(?=\d)/, "");
+        if (canonical.length > 78 || BigInt(canonical) > MAX_UINT256) {
           sendJson(req, res, 400, { error: "tokenId exceeds uint256" }, corsOrigin);
           return null;
         }
-        return BigInt(raw).toString();
+        return BigInt(canonical).toString();
       };
 
       if (url.pathname === "/health") {
@@ -232,16 +247,18 @@ export function createApi(repo: Repository, options: ApiOptions = {}) {
       }
       if (url.pathname === "/listings") {
         const parsed = page();
-        if (parsed) sendJson(req, res, 200, await repo.getListings({ ...parsed, excludeInvalidated: true }), corsOrigin);
+        if (parsed) sendJson(req, res, 200, await repo.getListings({ ...parsed, excludeInvalidated: true, excludeExpired: true }), corsOrigin);
         return;
       }
       sendJson(req, res, 404, { error: "not found" }, corsOrigin);
     } catch (error) {
-      // Log detail server-side; never leak database/RPC error text to clients.
-      console.error("api request failed", error);
+      // Log a redacted summary server-side (database errors can embed the
+      // connection URL); never leak error text to clients.
+      console.error("api request failed", formatError(error));
       sendJson(req, res, 500, { error: "internal error" }, corsOrigin);
     }
   });
+  server.maxConnections = 1000;
   server.headersTimeout = 10_000;
   server.requestTimeout = 30_000;
   server.keepAliveTimeout = 5_000;

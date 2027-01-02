@@ -3,9 +3,14 @@ import { createApi } from "./api.js";
 import { parseConfig } from "./config.js";
 import { createPublicBaseClient, pollOnce } from "./indexer.js";
 import { PgRepository } from "./repository.js";
-import { withRetry } from "./retry.js";
+import { formatError, pollDelayMs, withRetry } from "./retry.js";
 
 const config = parseConfig();
+if (config.startBlock === 0n) {
+  // Legal for local/fork chains, a multi-hour backfill from genesis on
+  // Base: warn loudly instead of silently burning RPC quota.
+  console.warn("START_BLOCK=0: indexing from genesis; on Base set START_BLOCK to the contract deployment block");
+}
 
 const pool = new Pool({
   connectionString: config.databaseUrl,
@@ -16,13 +21,13 @@ const pool = new Pool({
 // An idle-client error (database restart, network drop) is emitted on the
 // pool; without a listener it would crash the process.
 pool.on("error", (error) => {
-  console.error("postgres pool error", error);
+  console.error("postgres pool error", formatError(error));
 });
 const repo = new PgRepository(pool);
 // Serverless Postgres may need a wake-up on first connect; retry the
 // migration instead of crash-looping (fatal for a one-shot cron run).
 await withRetry(() => repo.migrate(), {
-  onRetry: (error, attempt) => console.error(`database migrate attempt ${attempt} failed, retrying`, error),
+  onRetry: (error, attempt) => console.error(`database migrate attempt ${attempt} failed, retrying`, formatError(error)),
 });
 
 const client = createPublicBaseClient(config.rpcUrl);
@@ -45,7 +50,7 @@ const api = createApi(repo, { corsOrigin: config.corsOrigin, rateLimitPerMinute:
 api.on("error", (error) => {
   // A listen failure (port taken) must fail the process so the host
   // restarts/alerts, not leave a poller running with no API.
-  console.error("api server error", error);
+  console.error("api server error", formatError(error));
   process.exit(1);
 });
 api.listen(config.port, () => {
@@ -63,7 +68,12 @@ api.listen(config.port, () => {
 let running = true;
 let wake: (() => void) | null = null;
 const shutdown = () => {
-  if (!running) return;
+  if (!running) {
+    // Second signal: the operator is done waiting for a long backfill
+    // chunk to finish. Cursors are resumable, so exiting is safe.
+    console.error("second shutdown signal, exiting now");
+    process.exit(1);
+  }
   running = false;
   wake?.();
 };
@@ -77,12 +87,13 @@ while (running) {
     failures = 0;
   } catch (error) {
     failures += 1;
-    console.error("indexer poll failed", error);
+    console.error("indexer poll failed", formatError(error));
   }
   if (!running) break;
-  // Back off exponentially while polls keep failing (RPC/DB outage) instead
-  // of hammering the failing dependency every POLL_MS; cap at 60s.
-  const delay = failures === 0 ? config.pollMs : Math.min(config.pollMs * 2 ** failures, 60_000);
+  // Back off exponentially while polls keep failing (RPC/DB outage), but
+  // never faster than POLL_MS: a long free-tier interval exists to let
+  // serverless Postgres scale to zero (see pollDelayMs).
+  const delay = pollDelayMs(config.pollMs, failures);
   await new Promise<void>((resolve) => {
     const timer = setTimeout(resolve, delay);
     wake = () => {

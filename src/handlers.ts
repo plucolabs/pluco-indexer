@@ -55,6 +55,8 @@ export const CONTRACT_EVENT_NAMES = new Set([
   "EIP712DomainChanged",
   "CollectionMetadataUpdated",
   "CollectionArtistChanged",
+  "CollectionStatusChanged",
+  "CollectionNameCategoryUpdated",
   "RegistrarSet",
   // PlucoCollection admin/mint events, watched on discovered collections.
   "ContractURIUpdated",
@@ -263,6 +265,17 @@ export async function applyLog(repo: Repository, log: DecodedLog): Promise<void>
     case "CollectionStatusChanged": {
       await discover(log.args.collection, "registry", null, null, null);
       await repo.setCollectionActive(s(log.args.collection), log.args.active === true || log.args.active === "true");
+      // Record verbatim like the other registry admin events, so the
+      // activation history (tx/block) survives, not just the current flag.
+      await repo.recordContractEvent({
+        source: "registry",
+        eventName: log.eventName,
+        address: log.address ?? null,
+        args: stringifyArgs(log.args),
+        blockNumber,
+        txHash: log.transactionHash,
+        logIndex,
+      });
       return;
     }
     case "CollectionMetadataUpdated": {
@@ -284,6 +297,23 @@ export async function applyLog(repo: Repository, log: DecodedLog): Promise<void>
           updateMetadata: true,
         },
       );
+      await repo.recordContractEvent({
+        source: "registry",
+        eventName: log.eventName,
+        address: log.address ?? null,
+        args: stringifyArgs(log.args),
+        blockNumber,
+        txHash: log.transactionHash,
+        logIndex,
+      });
+      return;
+    }
+    case "CollectionNameCategoryUpdated": {
+      // New name/category are in the log itself; no registry re-read
+      // needed. metadataUri is untouched (null preserves the stored one).
+      await discover(log.args.collection, "registry", null, log.args.name, log.args.category, {
+        updateMetadata: true,
+      });
       await repo.recordContractEvent({
         source: "registry",
         eventName: log.eventName,

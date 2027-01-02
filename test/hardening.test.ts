@@ -380,3 +380,158 @@ describe("0.6.1 comb regressions", () => {
     expect(() => createApi(repo, { rateLimitPerMinute: -1 })).toThrow(/rateLimitPerMinute/);
   });
 });
+
+describe("0.6.3 comb regressions", () => {
+  it("retries transient getBlockNumber failures instead of losing the run", async () => {
+    const repo = new InMemoryRepository();
+    let calls = 0;
+    const client = {
+      getBlockNumber: async () => {
+        calls += 1;
+        if (calls < 3) throw new Error("429 rate limit");
+        return 10n;
+      },
+      getLogs: async () => [],
+    } as never;
+    const head = await pollOnce(repo, client, {
+      rpcUrl: "http://127.0.0.1:8545", storefrontAddress: STOREFRONT,
+      startBlock: 5n, chunkSize: 100n, retryDelayMs: 1,
+    });
+    expect(head).toBe(10n);
+    expect(calls).toBe(3);
+    expect(await repo.getCursor()).toBe(10n);
+    await expect(pollOnce(repo, client, {
+      rpcUrl: "http://127.0.0.1:8545", storefrontAddress: STOREFRONT,
+      startBlock: 5n, chunkSize: 100n, maxRetries: 11,
+    })).rejects.toThrow(/maxRetries/);
+    await expect(pollOnce(repo, client, {
+      rpcUrl: "http://127.0.0.1:8545", storefrontAddress: STOREFRONT,
+      startBlock: 5n, chunkSize: 100n, retryDelayMs: 60_001,
+    })).rejects.toThrow(/retryDelayMs/);
+  });
+
+  it("reads the collections table once per poll, however many chunks backfill", async () => {
+    const repo = new InMemoryRepository();
+    let reads = 0;
+    const original = repo.getCollections.bind(repo);
+    repo.getCollections = async (page) => { reads += 1; return original(page); };
+    const client = { getBlockNumber: async () => 100n, getLogs: async () => [] } as never;
+    await pollOnce(repo, client, {
+      rpcUrl: "http://127.0.0.1:8545", storefrontAddress: STOREFRONT,
+      collectionAddresses: [COLLECTION], startBlock: 0n, chunkSize: 10n,
+    });
+    expect(reads).toBe(1);
+    expect((await original())[0].lastIndexedBlock).toBe("100");
+  });
+
+  it("hides time-expired offers, expired ranges and placeholder listings", async () => {
+    const repo = new InMemoryRepository();
+    const future = String(Math.floor(Date.now() / 1000) + 3600);
+    await repo.upsertMarketOffer({
+      offerId: "1", collection: COLLECTION, tokenId: "7", bidder: ALICE, amount: "5",
+      paymentToken: ZERO, expiresAt: "1000", status: "active", blockNumber: "5", txHash: "0xo1", logIndex: 0,
+    });
+    await repo.upsertMarketOffer({
+      offerId: "2", collection: COLLECTION, tokenId: "7", bidder: ALICE, amount: "5",
+      paymentToken: ZERO, expiresAt: future, status: "active", blockNumber: "5", txHash: "0xo2", logIndex: 1,
+    });
+    // acceptOffer reverts after expiry even without an OfferExpired log.
+    expect((await repo.getMarketOffers()).map((o) => o.offerId)).toEqual(["2"]);
+
+    // PriceUpdated before Listed (partial start) is a placeholder, not a listing.
+    await repo.updateMarketListingPrice("9", "10", ZERO, "8", "0xp", 0);
+    expect(await repo.getMarketListings()).toEqual([]);
+    await repo.upsertMarketListing({
+      listingId: "9", collection: COLLECTION, tokenId: "7", seller: ALICE, price: "9",
+      paymentToken: ZERO, active: true, blockNumber: "7", txHash: "0xl", logIndex: 0,
+    });
+    expect((await repo.getMarketListings()).map((l) => l.listingId)).toEqual(["9"]);
+
+    await repo.upsertRange({
+      rangeId: "1", voucherHash: "0x" + "11".repeat(32), creator: ALICE, buyer: null,
+      rangeStart: "1", rangeEnd: "2", price: "5", expiresAt: "1000", blockNumber: "5", txHash: "0xr1",
+    });
+    await repo.upsertRange({
+      rangeId: "2", voucherHash: "0x" + "22".repeat(32), creator: ALICE, buyer: null,
+      rangeStart: "3", rangeEnd: "4", price: "5", expiresAt: future, blockNumber: "5", txHash: "0xr2",
+    });
+    expect(await repo.getListings()).toHaveLength(2);
+    expect((await repo.getListings({ excludeExpired: true })).map((l) => l.rangeId)).toEqual(["2"]);
+    const { server, base } = await serve(repo);
+    try {
+      const body = await (await fetch(`${base}/listings`)).json();
+      expect(body.map((l: { rangeId: string }) => l.rangeId)).toEqual(["2"]);
+      expect((await fetch(`${base}/listings?offset=1000001`)).status).toBe(400);
+      expect((await fetch(`${base}/listings?offset=1000000`)).status).toBe(200);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("records registry status/name-category and storefront contract-URI events", async () => {
+    const repo = new InMemoryRepository();
+    await applyLog(repo, {
+      eventName: "CollectionRegistered", args: { collection: COLLECTION, artist: ALICE, name: "Old", category: "art" },
+      blockNumber: 10n, transactionHash: "0xreg", logIndex: 0, source: "registry",
+      registryCollection: { artist: ALICE, name: "Old", category: "art", metadataUri: "ipfs://meta" },
+    });
+    await applyLog(repo, {
+      eventName: "CollectionNameCategoryUpdated", args: { collection: COLLECTION, name: "New", category: "" },
+      blockNumber: 11n, transactionHash: "0xrename", logIndex: 0, source: "registry",
+    });
+    await applyLog(repo, {
+      eventName: "CollectionStatusChanged", args: { collection: COLLECTION, active: false },
+      blockNumber: 12n, transactionHash: "0xstatus", logIndex: 0, source: "registry",
+    });
+    await applyLog(repo, {
+      eventName: "ContractURIUpdated", args: { uri: "ipfs://contract" },
+      blockNumber: 13n, transactionHash: "0xuri", logIndex: 0, source: "storefront", address: STOREFRONT,
+    });
+    const [collection] = await repo.getCollections();
+    expect(collection).toMatchObject({ name: "New", category: "", metadataUri: "ipfs://meta", active: false });
+    expect(repo.contractEvents.map((e) => `${e.source}:${e.eventName}`)).toEqual([
+      "registry:CollectionNameCategoryUpdated",
+      "registry:CollectionStatusChanged",
+      "storefront:ContractURIUpdated",
+    ]);
+  });
+
+  it("in-memory page validation and mint range attribution match Postgres", async () => {
+    const repo = new InMemoryRepository();
+    await expect(repo.getMarketSales({ limit: 0 })).rejects.toThrow(/Invalid page limit/);
+    await expect(repo.getCollections({ offset: -1 })).rejects.toThrow(/Invalid page offset/);
+    for (const [rangeId, start, end] of [["1", "1", "10"], ["2", "5", "15"]] as const) {
+      await repo.upsertRange({
+        rangeId, voucherHash: "0x" + rangeId.repeat(64).slice(0, 64), creator: ALICE, buyer: null,
+        rangeStart: start, rangeEnd: end, price: "5", expiresAt: "2000000000", blockNumber: "5", txHash: "0xr" + rangeId,
+      });
+    }
+    await repo.recordMint({ tokenId: "7", buyer: BOB, creator: ALICE, price: "5", fee: "0", blockNumber: "6", txHash: "0xm", logIndex: 0 });
+    expect((await repo.getPiece("7"))?.rangeId).toBe("2");
+  });
+
+  it("API canonicalizes zero-padded token ids instead of rejecting them", async () => {
+    const repo = new InMemoryRepository();
+    await repo.recordMint({ tokenId: "1", buyer: ALICE, creator: BOB, price: "1", fee: "0", blockNumber: "5", txHash: "0xm", logIndex: 0 });
+    const { server, base } = await serve(repo);
+    try {
+      const res = await fetch(`${base}/pieces/${"0".repeat(100)}1`);
+      expect(res.status).toBe(200);
+      expect((await res.json()).owner).toBe(ALICE);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("config errors never echo an RPC API key", () => {
+    const env = { DATABASE_URL: "postgres://localhost:5432/pluco", STOREFRONT_ADDRESS: STOREFRONT };
+    let message = "";
+    try {
+      parseConfig({ ...env, BASE_RPC_URL: "ftp://rpc.example/v2/SECRETKEY" });
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+    expect(message).toMatch(/BASE_RPC_URL/);
+    expect(message).not.toContain("SECRETKEY");
+  });
+});
